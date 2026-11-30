@@ -7,7 +7,8 @@
   2. npm --prefix apps/mcp run build:sea            (standalone MCP sidecar exe)
   3. npm --prefix apps/desktop run tauri build      (signed with the updater private key)
   4. writes latest.json next to the installer       (version, notes, pub_date, windows-x86_64 signature + url)
-  5. uploads installer + latest.json with scp       (skipped with -DryRun: the commands are only printed)
+  5. writes install.json (version, file, sha256) for the one-line installer scripts/install.ps1
+  6. uploads installer, install.json, install.ps1, latest.json with scp (skipped with -DryRun: only printed)
 
   The updater private key never lives in the repo: pass -KeyPath or keep it at
   C:\Users\Administrator\.tauri\secrethub-updater.key (generated without a password).
@@ -82,9 +83,21 @@ $latest = Join-Path $bundleDir 'latest.json'
 [System.IO.File]::WriteAllText($latest, ($manifest | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "wrote $latest"
 
-# Upload the installer first, latest.json last, so clients never see a manifest that points at a missing file.
+# Manifest for the one-line installer (scripts/install.ps1): which installer to fetch and its SHA-256.
+$installInfo = [ordered]@{
+  version = $version
+  file    = $installerName
+  sha256  = (Get-FileHash -Algorithm SHA256 $installer).Hash
+}
+$installJson = Join-Path $bundleDir 'install.json'
+[System.IO.File]::WriteAllText($installJson, ($installInfo | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "wrote $installJson"
+
+# Upload the installer first and the manifests last, so no client sees a manifest that points at a missing file.
 $uploads = @(
   @{ Local = $installer; Remote = "${SshHost}:$RemoteDir/$installerName" },
+  @{ Local = $installJson; Remote = "${SshHost}:$RemoteDir/install.json" },
+  @{ Local = (Join-Path $PSScriptRoot 'install.ps1'); Remote = "${SshHost}:$RemoteDir/install.ps1" },
   @{ Local = $latest; Remote = "${SshHost}:$RemoteDir/latest.json" }
 )
 foreach ($item in $uploads) {
@@ -98,4 +111,5 @@ foreach ($item in $uploads) {
 $linkCmd = "ln -sfn '$installerName' '$RemoteDir/SecretHub-setup-latest.exe'"
 if ($DryRun) { Write-Host "[dry-run] ssh $SshHost $linkCmd" } else { Invoke-Step 'link latest installer' { ssh $SshHost $linkCmd } }
 Write-Host "download: $BaseUrl/SecretHub-setup-latest.exe"
+Write-Host "one-line install: irm $BaseUrl/install.ps1 | iex"
 Write-Host ('done' + $(if ($DryRun) { ' (dry run, nothing uploaded)' } else { '' }))

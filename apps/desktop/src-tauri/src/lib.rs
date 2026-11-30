@@ -51,6 +51,10 @@ pub(crate) fn database_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    if connect::cli_requested() {
+        connect::run_cli(context);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -201,7 +205,7 @@ pub fn run() {
             commands::choose_backup_file,
             commands::backup_restore
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building SecretHub")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
