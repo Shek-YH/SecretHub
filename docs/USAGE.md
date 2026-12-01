@@ -10,6 +10,18 @@ SecretHub 是一个本机加密的凭据与开发资源中心：把 API Key、�
 
 ## 1. 安装与启动
 
+### 1.0 一条命令安装（Windows 用户）
+
+在 PowerShell 里执行（当前用户安装，不需要管理员权限）：
+
+```powershell
+irm https://updates.9aizhuan.com/secrethub/install.ps1 | iex
+```
+
+它会下载最新安装包并校验 SHA-256、静默安装、自动注册 MCP 到 Claude Code / Claude Desktop / Cursor 并复制 skill（等同「设置 → 连接 AI 工具」），最后打开 SecretHub。用户还需要：在窗口里设置主密码；重启 Claude Code / Claude Desktop / Cursor 让它们加载 MCP。Claude Code 没装（PATH 里没有 `claude`）时这一项会显示 skipped，其他照常。
+
+注册这一步也可以单独执行：`secrethub-desktop.exe --connect-ai`（不开窗口，输出 JSON 结果，有失败项时退出码为 1）。
+
 ### 1.1 首次准备（每台电脑一次）
 
 ```bash
@@ -295,7 +307,7 @@ foreach ($n in 'secrethub-project-env','secrethub-import','secrethub-model-refre
 2. 先演练（构建并签名，生成 `latest.json`，只打印 scp 命令，不上传）：
    `powershell -File scripts\release-windows.ps1 -Notes "本次更新说明" -DryRun`（默认上传到 tx-bt 的 `/www/wwwroot/updates.9aizhuan.com/secrethub`）
 3. 确认无误后去掉 `-DryRun` 正式上传（先传安装包，最后传 `latest.json`）。`-SkipBuild` 可复用已有产物，`-Notes` 写更新说明。
-4. 产物在 `target/release/bundle/nsis/`：`SecretHub_<版本>_x64-setup.exe`、`.sig`、`latest.json`。
+4. 产物在 `target/release/bundle/nsis/`：`SecretHub_<版本>_x64-setup.exe`、`.sig`、`latest.json`、`install.json`（一条命令安装用：版本、文件名、SHA-256）。脚本同时上传 `scripts/install.ps1`，对应 §1.0 的安装命令。
 
 **客户端更新行为**：启动约 3 秒后检查，之后每小时一次；有新版本就静默下载（失败不打扰，下次再试）；下载完顶栏出现「更新」按钮，点击后静默安装并自动重启；一直不点，退出应用时静默安装（不自动重启）。「设置 → 软件更新 → 检查更新」是手动入口，会提示结果。安装前安装程序会先结束正在运行的 `secrethub-mcp.exe`（Claude 等客户端下次调用会自动重新拉起），避免文件被占用导致升级失败。
 

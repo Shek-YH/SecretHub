@@ -386,6 +386,38 @@ pub fn ai_connect_status(app: AppHandle) -> ConnectStatus {
     }
 }
 
+/// Command-line flag used by the one-line installer: connect AI tools, print the result, exit.
+pub const CLI_FLAG: &str = "--connect-ai";
+
+pub fn cli_requested() -> bool {
+    env::args().skip(1).any(|arg| arg == CLI_FLAG)
+}
+
+/// One JSON array on stdout; exit code 1 when any item failed. Nothing is "connected" if the
+/// sidecar is missing, so that also counts as a failure.
+pub fn cli_report(items: &[ConnectItem]) -> (String, i32) {
+    let failed = items.iter().any(|item| item.status == "failed");
+    let text = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned());
+    (text, i32::from(failed))
+}
+
+/// Headless run: no window, no vault, no background jobs; only the same steps as the settings button.
+pub fn run_cli(mut context: tauri::Context<tauri::Wry>) -> ! {
+    context.config_mut().app.windows.clear();
+    let code = match tauri::Builder::default().build(context) {
+        Ok(app) => {
+            let (text, code) = cli_report(&connect_all(app.handle()));
+            println!("{text}");
+            code
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            2
+        }
+    };
+    std::process::exit(code)
+}
+
 /// After an app upgrade, refresh skills and MCP paths if the user connected before.
 pub fn refresh_after_upgrade(app: AppHandle) {
     let Some(previous) = read_state(&app).connected_version else {
@@ -575,5 +607,21 @@ mod tests {
         );
         assert_eq!(find_in_path("claude", Some(path), &[".exe"]), None);
         assert_eq!(find_in_path("claude", None, &[".exe"]), None);
+    }
+
+    #[test]
+    fn cli_report_fails_only_on_failed_items() {
+        let ok = vec![
+            ConnectItem::new("claude-code", "skipped", "no claude"),
+            ConnectItem::new("cursor", "connected", "ok"),
+        ];
+        let (text, code) = cli_report(&ok);
+        assert_eq!(code, 0);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed[1]["id"], "cursor");
+        assert_eq!(parsed[1]["status"], "connected");
+
+        let bad = vec![ConnectItem::new("sidecar", "failed", "missing")];
+        assert_eq!(cli_report(&bad).1, 1);
     }
 }
