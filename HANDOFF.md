@@ -3,6 +3,7 @@
 > 推送前由 Claude 更新；另一台电脑打开 Claude 会话时会自动读到这里。
 
 ## 当前进度
+- **2026-12-01 Windows，分支 `claude/secrethub-white-screen-debug-535a10`**：修复白屏。根因：11-30 系统虚拟内存耗尽，WebView2 以 0xe0000008（OOM）崩溃，主进程不处理，窗口永久白屏而后台/MCP 照常运行。新增 `webview_recovery.rs`（仅 Windows，`webview2-com 0.39`）：渲染进程退出/卡死 → Reload；浏览器进程退出 → `request_restart`（启动不足 60 秒不重启，防循环）。验证：Rust 186 全过；用独立 identifier 的调试版实测杀渲染进程能重载、杀浏览器进程能自动重启。macOS 未处理。
 - **2026-11-27 Windows**：main 合入本地分支 `claude/click-view-no-response-5b5602`（AI 导入提示「查看」清空筛选并选中导入的第一条；`App.tsx` 冲突已解决，保留 main 的安全录入横幅）；`.gitignore` 加 graphify-out。验证：Rust 303、前端 212、MCP 322 全过（MCP 测试跑的是 `apps/mcp/dist`，**先 `npm run mcp:build` 再测**，否则会跑旧编译产物）。界面未目视。分支 `claude/secrethub-export-autotodo-e27656` 上另有 WIP 提交 `05e3fe1`（解锁窗口改为居中浮层弹窗，未合入、未目视，仅本机）。
 - 分支 `claude/project-optimization-71eb64`（2026-11-23）已由 PR #4 合入 main（`c95653a`）：同名 Key 导出、顶栏提示、两类不稳定测试修复。
 - **官网与 App 内链接（2026-11-22）**：官网 https://secrethub.bigstoneopc.com 已上线（仓库 bigstoneopc-sites 的 `sites/secrethub`，含 /privacy /terms /support 及 /zh/；Windows 下载指向 `updates.9aizhuan.com/secrethub/SecretHub-setup-latest.exe`，macOS 标「即将推出」，Mac 版发布后改该站 `product.json`）。App「设置」页新增 `AboutLinks.tsx`（官网/隐私政策/用户协议/帮助，随语言跳转，经 `openExternalUrl`）。更新源 `updates.9aizhuan.com` 未改。前端 tsc 通过、215 项测试通过；界面未在真实桌面窗口目视。隐私政策里写了「模型目录远程更新仅在配置了 `SECRETHUB_CATALOG_URL` 的构建中发生」，若以后正式启用该地址，需同步更新政策。
@@ -24,6 +25,7 @@
 - 使用说明 `docs/USAGE.md`（§6.1 发布安装包与自动更新）。
 
 ## 下一步
+- 白屏修复：合入 main 后随下个版本发布；本机运行中的 0.1.1 需手动重启才能恢复界面。
 - **Mac 版签名/公证（2026-11-19 已配好）**：更新私钥在 Mac `~/.tauri/secrethub-updater.key`（与应用公钥 ID `5F7FCDD1E5402B44` 一致）。Developer ID Application 证书（团队 853LA3T8VM，到期 2027-12-19）已导入登录钥匙串，私钥/CSR/证书备份在 `~/.config/secrethub-release/devid/`；公证 API Key `PNLMYNR4SZ`（Developer 角色）的 .p8 在 `~/.appstoreconnect/private_keys/`，配置在 `~/.config/secrethub-release/macos.env`（都不进 git）。首次正式构建（`release-macos.sh --dry-run`）全流程通过：.app 与 .dmg 均公证 Accepted 并 staple，`spctl` 显示 `source=Notarized Developer ID`；只是没上传。正式发布去掉 `--dry-run` 即可（需用户同意）。**待用户**：在 Mac 上打开 `target/release/bundle/macos/SecretHub.app` 看界面、测「连接 AI 工具」；把 `devid.key` 与 .p8 离线备份（.p8 苹果只给下载一次）。
 - Mac 首发：`bash scripts/release-macos.sh --notes "..." --dry-run` → 去掉 `--dry-run`；之后用两个版本在另一台 Mac 实测升级。Intel Mac 暂不支持（只打 aarch64）。
 - Windows 已回归（62d6c16）：`build:sea` + SEA smoke 通过、Rust 303 全过、MCP 仅 import-skill CRLF 既有失败。**未做**：Windows `tauri build`（NSIS）和前端测试（该 worktree 未 `npm --prefix apps/desktop ci`；本次未改前端代码）。
@@ -51,6 +53,6 @@
 ## 各电脑本地路径
 | 电脑 | 本地路径 | 分支 | 最后更新 |
 |---|---|---|---|
-| Windows | `F:\CCPJ\SecretHub` | main | 2026-11-27 04:00 |
+| Windows | `F:\CCPJ\SecretHub\.claude\worktrees\secrethub-white-screen-debug-535a10` | claude/secrethub-white-screen-debug-535a10 | 2026-12-01 10:54 |
 | Mac | `/Volumes/ZJ/AIPG/SecretHub` | claude/secrethub-export-autotodo-e27656 | 2026-11-22 00:00 |
 <!-- repo-sync:machines:end -->

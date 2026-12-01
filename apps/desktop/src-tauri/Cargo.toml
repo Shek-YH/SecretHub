@@ -38,6 +38,10 @@ reqwest.workspace = true
 secrethub-providers = { path = "../../../crates/providers" }
 tokio = { version = "1", features = ["time"] }
 
+[target.'cfg(windows)'.dependencies]
+# Same version Tauri uses; needed to watch WebView2 process crashes (webview_recovery.rs).
+webview2-com = "0.39"
+
 [dev-dependencies]
 tempfile = "3.27"
 secrethub-crypto = { path = "../../../crates/crypto" }
