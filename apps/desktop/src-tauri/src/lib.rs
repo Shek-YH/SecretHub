@@ -32,6 +32,7 @@ mod secure_input;
 mod sync;
 mod connect;
 mod update;
+mod webview_recovery;
 
 pub struct AppState {
     pub vault: Mutex<Option<VaultService>>,
@@ -90,6 +91,7 @@ pub fn run() {
             organize::start(app.handle().clone());
             connect::refresh_after_upgrade(app.handle().clone());
             update::start(app.handle().clone());
+            webview_recovery::install(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
