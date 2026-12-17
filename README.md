@@ -2,35 +2,46 @@
 
 Local-first developer secret and project environment manager for Windows.
 
-## Status
+## Start here
 
-The project is being built from the PRD in dependency order. The first release target is a secure vertical slice: create a master password, save encrypted secret metadata/payload, unlock after restart, select secrets, preview and export a `.env` file.
+See the [中文使用指南](docs/USAGE.md) for Windows setup, local backups, and optional AI client integration. The installer and the code in this checkout may differ. Connecting an AI client is not required for local use.
+
+- **Save a credential:** enter the value in SecretHub Desktop, not in a chat. Keep sensitive group variables marked secret.
+- **Prepare a project:** search and select multiple entries, choose individual group variables, and preview the target `.env`. Review overwrites and skip unwanted keys before writing. If a write is rejected after an external edit, preview again.
+- **Ask an agent:** start with “List the environment variable names this project needs and tell me which are missing. Do not write files.” Review the proposed changes in Desktop before approving an export.
+
+The MCP catalog can be read while the vault is locked. It excludes personal logins unless marked for development, cards, and notes. It can return non-secret group values when explicitly enabled. Exported `.env` files contain plaintext; other programs with filesystem access can read them.
 
 ## Development
 
 ```powershell
 npm install --prefix apps/desktop
-npm run dev
+npm install --prefix apps/mcp
 npm test
 npm run typecheck
 npm run build
+npm run mcp:test
+npm run mcp:smoke
 cargo test --workspace
-npx tauri build --debug
 ```
 
-The browser E2E uses the local Vite preview and the host-installed Chrome:
+For browser E2E, start Vite from the repository root. In a second terminal at the same location, run the test with Python Playwright and Chrome installed:
 
 ```powershell
-python C:\Users\Administrator\.codex\skills\webapp-testing\scripts\with_server.py --server "npm --prefix apps/desktop run dev -- --host 127.0.0.1" --port 1420 -- python tests/e2e/golden_path.py
+npm --prefix apps/desktop run dev -- --host 127.0.0.1 --port 1420
 ```
 
-The MSI and NSIS bundles are written to `target/debug/bundle`. The actual vault database lives in the per-user Tauri app-data directory, not in the repository.
+```powershell
+python tests/e2e/golden_path.py
+```
+
+For a desktop debug bundle, run `npx tauri build --debug` from `apps/desktop` after preparing the MCP sidecar. The MSI and NSIS bundles are written to `target/debug/bundle`. The actual vault database lives in the per-user Tauri app-data directory, not in the repository.
 
 ## CLI and MCP
 
 Build the shared-core CLI with `cargo build -p secrethub-cli`. It supports `status`, metadata-only `catalog`, hidden-input `create`, and `run --secret-id ... -- <program>` runtime injection without writing `.env`; set `SECRETHUB_DB_PATH` to target a specific local vault. Build and smoke-test the metadata-only MCP server with `npm run mcp:smoke`, then run `node apps/mcp/dist/index.js` over stdio.
 
-The MCP server exposes `secrethub_*` catalog/recommendation tools. It opens SQLite read-only, never decrypts payloads, and writes only a value-free pending plan; SecretHub Desktop must show the request and confirm before the existing safe export path writes project files.
+The MCP server opens SQLite read-only and never decrypts credential payloads. It queues requests for SecretHub Desktop. For a project environment plan, Desktop shows the proposed changes and requires confirmation before writing files.
 
 For runtime injection, copy `.secrethub.toml.example` to `.secrethub.toml` in a project and list only environment-key names. The file contains no Secret values and can be committed. Run `secrethub-cli run -- <program>` from that project.
 

@@ -69,7 +69,12 @@ export type MediaListing = { assets: MediaAsset[]; count: number; usage_bytes: n
 export type MediaImportItem = { path: string; ok: boolean; id: string | null; duplicate: boolean; error: string | null };
 export type MediaRequest = { requestId: string; path: string; filename: string; sizeBytes: number | null; problem: string | null; description: string; tags: string[]; createdAt: string };
 export type BackendModelSync = { id: string; status: string; count: number };
-export type ProjectEnvEntry = { original_key: string; key: string; value: string; source: 'managed' | 'manual'; secret_id?: string | null };
+export type ProjectEnvEntry = {
+  original_key: string; key: string; value: string;
+  source: 'managed' | 'manual' | 'existing' | 'ambiguous';
+  secret_id?: string | null;
+  candidates?: { id: string; name: string }[];
+};
 
 export type CatalogLastCheck = { at: number; result: 'updated' | 'up_to_date' | 'failed'; code?: string | null; detail: string };
 export type CatalogStatus = { serial: number; publishedAt: string; source: 'bundled' | 'remote'; urlConfigured: boolean; autoUpdate: boolean; lastCheck?: CatalogLastCheck | null };
@@ -134,16 +139,16 @@ export const backend = {
   export: (request: { directory: string; secret_ids: string[]; write_example: boolean; replace_existing: boolean; ensure_gitignore: boolean }) => invoke<void>('export_env', { request }),
   conflicts: (request: { directory: string; secret_ids: string[]; write_example: boolean; replace_existing: boolean; ensure_gitignore: boolean }) => invoke<string[]>('export_conflicts', { request }),
   chooseFolder: () => invoke<string | null>('choose_project_directory'),
-  exportPreviewV2: (request: ExportRequestV2) => invoke<{ rows: ExportRow[] }>('export_preview_v2', { request }),
-  exportApplyV2: (request: ExportRequestV2) => invoke<ExportOutcomeV2>('export_apply_v2', { request }),
+  exportPreviewV2: (request: ExportRequestV2) => invoke<{ rows: ExportRow[]; revision: string }>('export_preview_v2', { request }),
+  exportApplyV2: (request: ExportRequestV2, revision: string) => invoke<ExportOutcomeV2>('export_apply_v2', { request, revision }),
   profiles: () => invoke<BackendProfile[]>('profile_list'),
   saveProfile: (profile: { id: string; name: string; description: string; secret_ids: string[]; variables?: ProfileVariables }) => invoke<void>('profile_save', { request: profile }),
   deleteProfile: (id: string) => invoke<boolean>('profile_delete', { id }),
   projects: () => invoke<Array<{ id: string; path: string; display_name: string; last_used_at: number }>>('project_list'),
   recordProject: (path: string, display_name: string) => invoke<{ id: string; path: string; display_name: string; last_used_at: number }>('project_record', { path, display_name }),
   openProjectDirectory: (path: string) => invoke<void>('open_project_directory', { path }),
-  projectEnvPreview: (path: string) => invoke<ProjectEnvEntry[]>('project_env_preview', { path }),
-  projectEnvSave: (request: { directory: string; entries: ProjectEnvEntry[] }) => invoke<void>('project_env_save', { request }),
+  projectEnvPreview: (path: string) => invoke<{ revision: string; entries: ProjectEnvEntry[] }>('project_env_preview', { path }),
+  projectEnvSave: (request: { directory: string; revision: string; entries: ProjectEnvEntry[] }) => invoke<void>('project_env_save', { request }),
   tagList: () => invoke<string[]>('tag_list'),
   tagCreate: (name: string) => invoke<string>('tag_create', { name }),
   tagDelete: (name: string) => invoke<boolean>('tag_delete', { name }),

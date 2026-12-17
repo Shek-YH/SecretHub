@@ -7,7 +7,7 @@ use arboard::Clipboard;
 use secrethub_core::{NewSecretInput, VaultService};
 use secrethub_exporter::{
     detect_conflicts, parse_env_entries, parse_json_entries, render_env, validate_export_directory,
-    write_atomic, EnvEntry, ExportError,
+    EnvEntry, ExportError,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -92,29 +92,7 @@ pub struct ImportRequest {
     pub confirmed: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ProjectEnvEntry {
-    pub original_key: String,
-    pub key: String,
-    pub value: String,
-    pub source: String,
-    pub secret_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ProjectEnvSaveEntry {
-    pub original_key: String,
-    pub key: String,
-    pub value: String,
-    pub source: String,
-    pub secret_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ProjectEnvSaveRequest {
-    pub directory: String,
-    pub entries: Vec<ProjectEnvSaveEntry>,
-}
+pub(crate) mod project_env;
 
 pub(crate) fn vault_from_state<'a>(
     state: &'a State<'_, AppState>,
@@ -377,10 +355,8 @@ pub fn secret_copy_all(id: String, state: State<'_, AppState>) -> Result<(), Str
             .as_ref()
             .ok_or_else(|| "vault unavailable".to_owned())?;
         let metadata = vault
-            .list_metadata()
+            .get_metadata(&id)
             .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|item| item.id == id)
             .ok_or_else(|| "secret not found".to_owned())?;
         if !metadata.ai_visible() {
             return Err(UNAVAILABLE.to_owned());
@@ -388,7 +364,7 @@ pub fn secret_copy_all(id: String, state: State<'_, AppState>) -> Result<(), Str
         if metadata.value_type == "login" {
             login_entries(vault, &metadata)?
         } else if metadata.value_type == "env_group" {
-            group_entries(vault, &id, None)?
+            group_entries(vault, &metadata, None)?
         } else {
             let value = vault.read_secret(&id).map_err(|error| error.to_string())?;
             let rows = vault
@@ -754,42 +730,50 @@ fn login_entries(
 /// group's own order. Secret values are decrypted here, right before they are written.
 pub(crate) fn group_entries(
     vault: &VaultService,
-    id: &str,
+    item: &secrethub_storage::SecretMetadata,
     names: Option<&[String]>,
 ) -> Result<Vec<EnvEntry>, String> {
+    Ok(group_export_fields(vault, item, names)?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
+pub(crate) fn group_export_fields(
+    vault: &VaultService,
+    item: &secrethub_storage::SecretMetadata,
+    names: Option<&[String]>,
+) -> Result<Vec<(EnvEntry, bool)>, String> {
+    let id = &item.id;
     let descriptions: std::collections::HashMap<String, String> = vault
         .group_variables(id)
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|row| (row.name, row.description))
         .collect();
-    let header = vault
-        .list_metadata()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|item| item.id == id)
-        .map(|item| group_comment(&item.name, &item.category));
+    let header = group_comment(&item.name, &item.category);
     Ok(vault
         .group_values(id, names)
         .map_err(|error| error.to_string())?
         .into_iter()
         .enumerate()
-        .map(|(index, (name, value, _))| {
+        .map(|(index, (name, value, secret))| {
             // Comments only: the group's name and category above its first variable, then one
             // line of purpose per variable. Never a value.
             let description = descriptions.get(&name).map_or("", |text| text.trim());
             let mut lines: Vec<&str> = Vec::new();
             if index == 0 {
-                lines.extend(header.as_deref());
+                lines.push(&header);
             }
             if !description.is_empty() {
                 lines.push(description);
             }
-            if lines.is_empty() {
+            let entry = if lines.is_empty() {
                 EnvEntry::new(name, value)
             } else {
                 EnvEntry::with_comment(name, value, lines.join("\n"))
-            }
+            };
+            (entry, secret)
         })
         .collect())
 }
@@ -853,6 +837,15 @@ pub(crate) fn entries_for(
     with_capabilities: bool,
 ) -> Result<Vec<EnvEntry>, String> {
     let metadata = vault.list_metadata().map_err(|error| error.to_string())?;
+    entries_from_metadata(vault, &metadata, ids, with_capabilities)
+}
+
+pub(crate) fn entries_from_metadata(
+    vault: &VaultService,
+    metadata: &[secrethub_storage::SecretMetadata],
+    ids: &[String],
+    with_capabilities: bool,
+) -> Result<Vec<EnvEntry>, String> {
     let mut entries = Vec::new();
     for id in ids {
         let item = metadata
@@ -875,7 +868,7 @@ pub(crate) fn entries_for(
             continue;
         }
         if item.value_type == "env_group" {
-            for (index, entry) in group_entries(vault, id, None)?.into_iter().enumerate() {
+            for (index, entry) in group_entries(vault, item, None)?.into_iter().enumerate() {
                 entries.push(if separator_before && index == 0 {
                     entry.with_separator_before()
                 } else {
@@ -1340,9 +1333,10 @@ pub fn export_conflicts(
         .ok_or_else(|| "vault unavailable".to_owned())?;
     let directory = validate_export_directory(Path::new(&request.directory))
         .map_err(|error| error.to_string())?;
-    let existing = std::fs::read_to_string(directory.join(".env")).unwrap_or_default();
+    let existing = plan::read_optional(&directory.join(".env")).map_err(|error| error.message)?;
     let entries = export_entries(vault, &request.secret_ids)?;
-    detect_conflicts(&existing, &entries).map_err(|error| error.to_string())
+    detect_conflicts(&existing, &entries)
+        .map_err(|_| "existing .env could not be parsed; fix its syntax first".to_owned())
 }
 
 #[tauri::command]
@@ -1462,131 +1456,34 @@ pub fn open_project_directory(path: String) -> Result<(), String> {
     open::that(directory).map_err(|error| error.to_string())
 }
 
-fn metadata_for_env_key<'a>(
-    metadata: &'a [secrethub_storage::SecretMetadata],
-    key: &str,
-) -> Option<&'a secrethub_storage::SecretMetadata> {
-    metadata.iter().find(|item| {
-        item.ai_visible()
-            && !item.is_json_item()
-            && (item.env_key == key
-                || safe_model_env_key(item) == key
-                || safe_endpoint_env_key(item) == key)
-    })
-}
-
-fn managed_env_value(
-    vault: &VaultService,
-    metadata: &secrethub_storage::SecretMetadata,
-    key: &str,
-) -> Result<Option<String>, String> {
-    if metadata.env_key == key {
-        return vault
-            .read_secret(&metadata.id)
-            .map(Some)
-            .map_err(|error| error.to_string());
-    }
-    if safe_model_env_key(metadata) == key && !metadata.model_id.trim().is_empty() {
-        return Ok(Some(metadata.model_id.clone()));
-    }
-    if safe_endpoint_env_key(metadata) == key && !metadata.endpoint_url.trim().is_empty() {
-        return Ok(Some(metadata.endpoint_url.clone()));
-    }
-    Ok(None)
-}
-
 #[tauri::command]
 pub fn project_env_preview(
     path: String,
     state: State<'_, AppState>,
-) -> Result<Vec<ProjectEnvEntry>, String> {
+) -> Result<project_env::Preview, String> {
     touch_activity(&state)?;
     let directory =
         validate_export_directory(Path::new(&path)).map_err(|error| error.to_string())?;
-    let contents = fs::read_to_string(directory.join(".env")).unwrap_or_default();
-    let parsed = parse_env_entries(&contents).map_err(|error| error.to_string())?;
-    let vault = vault_from_state(&state)?;
-    let vault = vault
+    let guard = vault_from_state(&state)?;
+    let vault = guard
         .as_ref()
         .ok_or_else(|| "vault unavailable".to_owned())?;
-    let metadata = vault.list_metadata().map_err(|error| error.to_string())?;
-    parsed
-        .into_iter()
-        .map(|entry| {
-            if let Some(secret) = metadata_for_env_key(&metadata, &entry.key) {
-                return Ok(ProjectEnvEntry {
-                    original_key: entry.key.clone(),
-                    key: entry.key,
-                    value: "••••••••".to_owned(),
-                    source: "managed".to_owned(),
-                    secret_id: Some(secret.id.clone()),
-                });
-            }
-            Ok(ProjectEnvEntry {
-                original_key: entry.key.clone(),
-                key: entry.key,
-                value: entry.value,
-                source: "manual".to_owned(),
-                secret_id: None,
-            })
-        })
-        .collect()
+    project_env::preview(vault, &directory)
 }
 
 #[tauri::command]
 pub fn project_env_save(
-    request: ProjectEnvSaveRequest,
+    request: project_env::SaveRequest,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     touch_activity(&state)?;
     let directory = validate_export_directory(Path::new(&request.directory))
         .map_err(|error| error.to_string())?;
-    let vault = vault_from_state(&state)?;
-    let vault = vault
+    let guard = vault_from_state(&state)?;
+    let vault = guard
         .as_ref()
         .ok_or_else(|| "vault unavailable".to_owned())?;
-    let metadata = vault.list_metadata().map_err(|error| error.to_string())?;
-    let mut keys = std::collections::HashSet::new();
-    let mut entries = Vec::with_capacity(request.entries.len());
-    for item in request.entries {
-        let key = item.key.trim().to_owned();
-        if key.is_empty() {
-            return Err("environment variable key cannot be empty".to_owned());
-        }
-        if !keys.insert(key.clone()) {
-            return Err(format!("duplicate environment variable key: {key}"));
-        }
-        let value = if item.source == "managed" {
-            let secret_id = item
-                .secret_id
-                .as_deref()
-                .ok_or_else(|| "managed environment entry is missing its secret id".to_owned())?;
-            let secret = metadata
-                .iter()
-                .find(|candidate| candidate.id == secret_id)
-                .ok_or_else(|| {
-                    "managed environment entry references a missing secret".to_owned()
-                })?;
-            managed_env_value(vault, secret, &item.original_key)?
-                .ok_or_else(|| "managed environment entry is no longer available".to_owned())?
-        } else {
-            item.value
-        };
-        entries.push(EnvEntry::new(key, value));
-    }
-    let content = render_env(&entries).map_err(|error| error.to_string())?;
-    write_atomic(&directory.join(".env"), &content, true).map_err(|error| error.to_string())?;
-    let display_name = directory
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("project");
-    vault
-        .record_project(directory.to_string_lossy().as_ref(), display_name)
-        .map_err(|error| error.to_string())?;
-    vault
-        .record_action("project_env_saved", None, "{\"source\":\"desktop\"}")
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    project_env::save(vault, &directory, request)
 }
 
 #[tauri::command]

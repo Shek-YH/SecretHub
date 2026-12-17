@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{Cursor, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use thiserror::Error;
 
@@ -270,71 +271,157 @@ pub fn write_atomic(
     contents: &str,
     replace_existing: bool,
 ) -> Result<(), ExportError> {
-    if path.exists() && !replace_existing {
+    if !replace_existing && fs::symlink_metadata(path).is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "target exists; explicit replacement required",
         )
         .into());
     }
-    let temp_path = path.with_extension(format!(
-        "{}tmp",
-        path.extension()
-            .and_then(|value| value.to_str())
-            .map(|value| format!("{}.", value))
-            .unwrap_or_default()
-    ));
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp_path)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-    }
-    if replace_existing && path.exists() {
-        fs::remove_file(path)?;
-    }
-    fs::rename(temp_path, path)?;
+    let (temp_path, mut file) = create_atomic_temp(path)?;
+    let write_result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = write_result.and_then(|()| {
+        if replace_existing {
+            fs::rename(&temp_path, path)?;
+        } else {
+            fs::hard_link(&temp_path, path)?;
+        }
+        Ok(())
+    });
+    let _ = fs::remove_file(&temp_path);
+    result?;
     Ok(())
 }
 
-pub fn gitignore_has_env(path: &Path) -> Result<bool, ExportError> {
-    if !path.exists() {
-        return Ok(false);
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_atomic_temp(path: &Path) -> Result<(PathBuf, fs::File), ExportError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no file name")
+    })?;
+    loop {
+        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = file_name.to_os_string();
+        temp_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
+        let temp_path = parent.join(temp_name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    let contents = fs::read_to_string(path)?;
-    Ok(contents
-        .lines()
-        .map(str::trim)
-        .any(|line| matches!(line, ".env" | ".env.*" | "*.env" | "**/.env")))
+}
+
+fn read_gitignore(path: &Path) -> Result<Option<String>, ExportError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(metadata) if metadata.is_file() => Ok(Some(fs::read_to_string(path)?)),
+        Ok(_) => Err(std::io::Error::other("expected a regular .gitignore file").into()),
+    }
+}
+
+pub fn gitignore_has_env(path: &Path) -> Result<bool, ExportError> {
+    let Some(contents) = read_gitignore(path)? else {
+        return Ok(false);
+    };
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    if has_git_metadata(directory)? {
+        let status = std::process::Command::new("git")
+            .args(["check-ignore", "--no-index", "--quiet", "--", ".env"])
+            .current_dir(directory)
+            .output()?
+            .status;
+        if status.success() {
+            return Ok(true);
+        }
+        if status.code() == Some(1) {
+            return Ok(false);
+        }
+        return Err(std::io::Error::other(format!(
+            "git check-ignore failed with status {}",
+            status
+        ))
+        .into());
+    }
+    let mut ignored = false;
+    for line in contents.lines().map(str::trim_end) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('!') {
+            ignored = false;
+        } else if matches!(line, ".env" | "/.env" | "**/.env" | "*.env" | "*") {
+            ignored = true;
+        }
+    }
+    Ok(ignored)
 }
 
 pub fn ensure_gitignore_env(path: &Path) -> Result<bool, ExportError> {
     if gitignore_has_env(path)? {
         return Ok(false);
     }
-    let previous = if path.exists() {
-        fs::read_to_string(path)?
-    } else {
-        String::new()
-    };
+    let original = read_gitignore(path)?;
+    let previous = original.as_deref().unwrap_or_default();
     let separator = if previous.is_empty() || previous.ends_with('\n') {
         ""
     } else {
         "\n"
     };
-    write_atomic(path, &format!("{}{}.env\n", previous, separator), true)?;
+    if read_gitignore(path)? != original {
+        return Err(std::io::Error::other(".gitignore changed during export").into());
+    }
+    write_atomic(
+        path,
+        &format!("{}{}.env\n", previous, separator),
+        original.is_some(),
+    )?;
+    if !gitignore_has_env(path)? {
+        return Err(std::io::Error::other(".env is not ignored after updating .gitignore").into());
+    }
     Ok(true)
 }
 
 pub fn env_is_tracked(directory: &Path) -> Result<bool, ExportError> {
+    if !has_git_metadata(directory)? {
+        return Ok(false);
+    }
     let status = std::process::Command::new("git")
-        .args(["ls-files", "--error-unmatch", "--", ".env"])
+        .args(["ls-files", "--cached", "-z", "--", ".env"])
         .current_dir(directory)
         .output()?;
-    Ok(status.status.success())
+    if status.status.success() {
+        return Ok(!status.stdout.is_empty());
+    }
+    Err(std::io::Error::other(format!(
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&status.stderr).trim()
+    ))
+    .into())
+}
+
+fn has_git_metadata(directory: &Path) -> Result<bool, std::io::Error> {
+    for ancestor in directory.ancestors() {
+        match fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn validate_key(key: &str) -> Result<(), ExportError> {

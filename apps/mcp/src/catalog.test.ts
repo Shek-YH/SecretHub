@@ -1,4 +1,5 @@
 import { createCatalogStore, recommendForStack, type CatalogStore } from './catalog.js';
+import { vi } from 'vitest';
 
 function store(): CatalogStore {
   return createCatalogStore({
@@ -29,6 +30,30 @@ describe('AI-safe catalog', () => {
 
   it('recommends keys for any provider in the shared catalog, including aliases', () => {
     expect(recommendForStack(['claude-code', 'Kimi', 'grok'], store()).recommended).toEqual(['MOONSHOT_API_KEY', 'ANTHROPIC_API_KEY', 'XAI_API_KEY']);
+  });
+
+  it('finds an exact environment key beyond the first 100 search matches', () => {
+    const catalog = createCatalogStore({
+      secrets: [
+        ...Array.from({ length: 101 }, (_, index) => ({ id: `distractor-${index}`, name: `OPENAI_API_KEY legacy ${index}`, provider: 'other', envKey: `OTHER_KEY_${index}`, status: 'valid', tags: [], hasValue: true })),
+        { id: 'exact', name: 'OpenAI', provider: 'openai', envKey: 'OPENAI_API_KEY', status: 'valid', tags: [], hasValue: true },
+      ],
+      profiles: [],
+      projects: [],
+    });
+    expect(recommendForStack(['openai'], catalog)).toEqual({
+      recommended: ['OPENAI_API_KEY'],
+      available: ['OPENAI_API_KEY'],
+      missing: [],
+    });
+  });
+
+  it('checks all recommended keys with one exact-key lookup', () => {
+    const catalog = store();
+    const availableEnvKeys = vi.fn(catalog.availableEnvKeys);
+    const result = recommendForStack(['OpenAI', 'Supabase'], { ...catalog, availableEnvKeys });
+    expect(availableEnvKeys).toHaveBeenCalledTimes(1);
+    expect(availableEnvKeys).toHaveBeenCalledWith(result.recommended);
   });
 });
 

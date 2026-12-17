@@ -471,20 +471,117 @@ pub struct WriteOptions {
     pub replace_existing: bool,
 }
 
-fn read_optional(path: &Path) -> Result<String, PlanError> {
-    match fs::read_to_string(path) {
-        Ok(contents) => Ok(contents),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(PlanError::new("io", format!("filesystem error: {error}"))),
+pub(crate) fn snapshot(path: &Path) -> Result<Option<String>, PlanError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(export_failure(error.into())),
+        Ok(metadata) if metadata.is_file() => fs::read_to_string(path)
+            .map(Some)
+            .map_err(|error| export_failure(error.into())),
+        Ok(_) => Err(PlanError::new("io", "expected a regular project file")),
     }
 }
 
-/// Shared by `export_env` and plan confirmation: tracked-.env and .gitignore
-/// checks run before anything is written.
+pub(crate) fn read_optional(path: &Path) -> Result<String, PlanError> {
+    Ok(snapshot(path)?.unwrap_or_default())
+}
+
+struct ProjectFile<'path> {
+    path: &'path Path,
+    original: Option<String>,
+    prepared: String,
+}
+
+impl<'path> ProjectFile<'path> {
+    fn prepare(
+        path: &'path Path,
+        entries: &[EnvEntry],
+        options: &WriteOptions,
+        example: bool,
+    ) -> Result<Self, PlanError> {
+        let original = snapshot(path)?;
+        if !options.merge_existing && !options.replace_existing && original.is_some() {
+            return Err(PlanError::new(
+                "io",
+                "target exists; explicit replacement required",
+            ));
+        }
+        let previous = original.as_deref().unwrap_or_default();
+        let prepared = match (options.merge_existing, example) {
+            (true, true) => merge_example(previous, entries),
+            (true, false) => merge_env(previous, entries),
+            (false, true) => render_example(entries),
+            (false, false) => render_env(entries),
+        }
+        .map_err(export_failure)?;
+        Ok(Self {
+            path,
+            original,
+            prepared,
+        })
+    }
+
+    fn commit(&self) -> Result<bool, PlanError> {
+        if snapshot(self.path)? != self.original {
+            return Err(PlanError::new(
+                "file_changed",
+                "project file changed during export; preview again",
+            ));
+        }
+        if self.original.as_deref() == Some(&self.prepared) {
+            return Ok(false);
+        }
+        write_atomic(self.path, &self.prepared, self.original.is_some()).map_err(export_failure)?;
+        Ok(true)
+    }
+
+    fn restore_example(&self) -> Result<(), PlanError> {
+        if snapshot(self.path)?.as_deref() != Some(&self.prepared) {
+            return Err(PlanError::new(
+                "file_changed",
+                ".env.example changed during export",
+            ));
+        }
+        match &self.original {
+            Some(previous) => write_atomic(self.path, previous, true).map_err(export_failure),
+            None => fs::remove_file(self.path).map_err(|error| export_failure(error.into())),
+        }
+    }
+}
+
+fn commit_project_files(
+    env: &ProjectFile<'_>,
+    example: Option<&ProjectFile<'_>>,
+) -> Result<(), PlanError> {
+    let example_changed = example
+        .map(ProjectFile::commit)
+        .transpose()?
+        .unwrap_or(false);
+    if let Err(error) = env.commit() {
+        if example_changed && example.is_some_and(|file| file.restore_example().is_err()) {
+            return Err(PlanError::new(
+                "partial_write",
+                ".env was not written; check .env.example before retrying",
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn write_project_env(
     directory: &Path,
     entries: &[EnvEntry],
     options: &WriteOptions,
+) -> Result<(), PlanError> {
+    write_checked_project_env(directory, entries, options, None)
+}
+
+pub(crate) fn write_checked_project_env(
+    directory: &Path,
+    entries: &[EnvEntry],
+    options: &WriteOptions,
+    expected: Option<Option<&str>>,
 ) -> Result<(), PlanError> {
     let directory = validate_export_directory(directory).map_err(export_failure)?;
     if env_is_tracked(&directory).map_err(export_failure)? {
@@ -493,40 +590,29 @@ pub fn write_project_env(
             ".env is already tracked by Git; remediation required before export",
         ));
     }
-    let gitignore = directory.join(".gitignore");
-    if !gitignore_has_env(&gitignore).map_err(export_failure)? {
-        if options.ensure_gitignore {
-            ensure_gitignore_env(&gitignore).map_err(export_failure)?;
-        } else {
-            return Err(PlanError::new(
-                "gitignore",
-                ".env is not protected by .gitignore; explicit remediation required",
-            ));
-        }
-    }
     let env_path = directory.join(".env");
     let example_path = directory.join(".env.example");
-    if options.merge_existing {
-        let content = merge_env(&read_optional(&env_path)?, entries).map_err(export_failure)?;
-        let example = if options.write_example {
-            Some(merge_example(&read_optional(&example_path)?, entries).map_err(export_failure)?)
-        } else {
-            None
-        };
-        write_atomic(&env_path, &content, true).map_err(export_failure)?;
-        if let Some(example) = example {
-            write_atomic(&example_path, &example, true).map_err(export_failure)?;
-        }
-    } else {
-        let content = render_env(entries).map_err(export_failure)?;
-        write_atomic(&env_path, &content, options.replace_existing).map_err(export_failure)?;
-        if options.write_example {
-            let example = render_example(entries).map_err(export_failure)?;
-            write_atomic(&example_path, &example, options.replace_existing)
-                .map_err(export_failure)?;
-        }
+    let env = ProjectFile::prepare(&env_path, entries, options, false)?;
+    if expected.is_some_and(|previous| previous != env.original.as_deref()) {
+        return Err(PlanError::new(
+            "file_changed",
+            ".env changed; reopen the editor before saving",
+        ));
     }
-    Ok(())
+    let example = options
+        .write_example
+        .then(|| ProjectFile::prepare(&example_path, entries, options, true))
+        .transpose()?;
+    let gitignore = directory.join(".gitignore");
+    if options.ensure_gitignore {
+        ensure_gitignore_env(&gitignore).map_err(export_failure)?;
+    } else if !gitignore_has_env(&gitignore).map_err(export_failure)? {
+        return Err(PlanError::new(
+            "gitignore",
+            ".env is not protected by .gitignore; explicit remediation required",
+        ));
+    }
+    commit_project_files(&env, example.as_ref())
 }
 
 // ------------------------------------------------------- vault integration
@@ -972,6 +1058,35 @@ mod tests {
     use secrethub_storage::Database;
 
     const FAKE_VALUE: &str = "fake-test-value-do-not-leak";
+
+    #[test]
+    fn failed_project_commit_preserves_concurrent_edits_and_restores_example() {
+        let project = tempfile::tempdir().unwrap();
+        let env_path = project.path().join(".env");
+        let example_path = project.path().join(".env.example");
+        let options = WriteOptions {
+            ensure_gitignore: true,
+            write_example: true,
+            merge_existing: true,
+            replace_existing: false,
+        };
+        let entries = [EnvEntry::new("TOKEN", FAKE_VALUE)];
+        fs::write(&env_path, "PORT=4000\n").unwrap();
+        fs::write(&example_path, "BAD LINE\n").unwrap();
+        assert!(write_project_env(project.path(), &entries, &options).is_err());
+        assert!(!project.path().join(".gitignore").exists());
+        assert_eq!(fs::read_to_string(&env_path).unwrap(), "PORT=4000\n");
+        fs::write(&example_path, "PORT=\n").unwrap();
+        let env = ProjectFile::prepare(&env_path, &entries, &options, false).unwrap();
+        let example = ProjectFile::prepare(&example_path, &entries, &options, true).unwrap();
+        fs::write(&env_path, "PORT=5000\n").unwrap();
+        assert_eq!(
+            commit_project_files(&env, Some(&example)).unwrap_err().code,
+            "file_changed"
+        );
+        assert_eq!(fs::read_to_string(&example_path).unwrap(), "PORT=\n");
+        assert_eq!(fs::read_to_string(&env_path).unwrap(), "PORT=5000\n");
+    }
 
     fn facts(endpoint: &str, models: &[&str]) -> SecretFacts {
         SecretFacts {

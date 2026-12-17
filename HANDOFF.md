@@ -21,7 +21,7 @@
   - 常用 10 家服务商、按类型录入、配置组导出、AI 整理导入（打码视图 + 护栏 + 批次撤销）、带注释导出；
   - **可分发安装包**：MCP 打成单文件 exe（Node SEA，sidecar `secrethub-mcp.exe`），用户无需装 Node；设置页「连接 AI 工具」一键注册 Claude Code / Claude Desktop / Cursor 的 MCP 并复制 5 个 skill；
   - **静默自动更新**（tauri-plugin-updater）：启动 3 秒后 + 每小时检查，静默下载，顶栏「更新」按钮，退出时静默安装；NSIS 当前用户安装、中文、安装前结束 sidecar 进程。
-  - 更新地址：`https://updates.9aizhuan.com/secrethub/latest.json`（腾讯宝塔服务器 `tx-bt` 的静态站点 `/www/wwwroot/updates.9aizhuan.com`，每个产品一个子目录；DNSPod A 记录 + acme.sh Let's Encrypt 证书自动续期，已验证 HTTPS 200）。
+  - 更新地址：`https://updates.9aizhuan.com/secrethub/latest.json`（由维护者控制的 HTTPS 静态托管；本记录不包含主机别名或服务器目录）。
 - 使用说明 `docs/USAGE.md`（§6.1 发布安装包与自动更新）。
 
 ## 下一步
@@ -30,10 +30,10 @@
 - Mac 首发：`bash scripts/release-macos.sh --notes "..." --dry-run` → 去掉 `--dry-run`；之后用两个版本在另一台 Mac 实测升级。Intel Mac 暂不支持（只打 aarch64）。
 - Windows 已回归（62d6c16）：`build:sea` + SEA smoke 通过、Rust 303 全过、MCP 仅 import-skill CRLF 既有失败。**未做**：Windows `tauri build`（NSIS）和前端测试（该 worktree 未 `npm --prefix apps/desktop ci`；本次未改前端代码）。
 - 0.1.1 已上线：把全局 CLAUDE.md 第 18 节改成调用 `secrethub_request_input`（由主会话处理），再停用 `F:\AIrules\secure-input` 临时方案。
-- 本机 SecretHub 跑的是 `F:\CCPJ\SecretHub\target\release\secrethub-desktop.exe`（不是安装版，不会自动更新）；要用上新表单需在主目录拉 main 后重新构建，或在另一台机器装 0.1.1。
+- 本机 SecretHub 跑的是仓库构建目录中的 release 版可执行文件（不是安装版，不会自动更新）；要用上新表单需在主分支重新构建，或在另一台机器安装对应版本。
 - 已修复（2026-11-18）：`organize_fixture` 偶发失败。根因是导出顺序跟随 `list_metadata`（`updated_at DESC`，秒级），写入跨秒时分组顺序会变，测试却假设「野草云宝塔面板」前面一定有空行；已改成与顺序无关的断言。
 - 真机试一次有效大模型 Key 的「获取模型列表」（单测用的是本地假服务）。
-- 已发布 0.1.0（2026-11-16）、0.1.1（2026-11-17）：安装包固定下载链接 https://updates.9aizhuan.com/secrethub/SecretHub-setup-latest.exe（发布脚本每次自动更新这个软链接），已写入飞书「线上网站与管理后台」表格。
+- 已发布 0.1.0（2026-11-16）、0.1.1（2026-11-17）：安装包固定下载链接由产品网站提供，发布脚本更新 latest 链接。
 - 升级链路要连发两个版本，在**另一台干净机器或虚拟机**上装旧版再测升级；本机正在使用 SecretHub，不要在本机装安装包。
 - 真机测「连接 AI 工具」按钮、按类型添加、AI 导入通知与撤销。
 - 已修复（2026-11-23）：顶栏操作提示（撤销导入成功、加载失败等）原来只在 API Key 页显示，现在所有页面都显示，切换页面时清空。
@@ -41,7 +41,7 @@
 
 ## 注意事项
 - 新电脑先执行 `npm --prefix apps/desktop ci`、`npm --prefix apps/mcp ci`、`npm --prefix apps/mcp run build`；打包前再 `npm --prefix apps/mcp run build:sea`。
-- **更新签名私钥** `C:\Users\Administrator\.tauri\secrethub-updater.key`（无密码，不进 git）：丢了老版本就收不到更新，需用户离线备份；在 Mac 上发版也要同一个文件。
+- **更新签名私钥** 保存在维护者用户目录下的 `.tauri/secrethub-updater.key`（不进 git）；丢失会影响已安装版本接收更新，需离线备份。
 - 在 PowerShell 手动 `tauri build` 会因空的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 卡住，用发布脚本。
 - 安装包未做代码签名（用户决定先不签），会有 SmartScreen 提示；SEA 注入后 node.exe 原签名失效，可能被杀软误报。
 - import-skill front matter 用例已改为先统一换行再断言，Windows CRLF 检出下也能通过（2026-11-23）。前端 vitest `testTimeout` 调到 20 秒，消除负载下 userEvent 表单用例偶发超时。
@@ -53,6 +53,6 @@
 ## 各电脑本地路径
 | 电脑 | 本地路径 | 分支 | 最后更新 |
 |---|---|---|---|
-| Windows | `F:\CCPJ\SecretHub\.claude\worktrees\single-command-install-mcp-d97ab9` | claude/single-command-install-mcp-d97ab9 | 2026-11-30 12:55 |
-| Mac | `/Volumes/ZJ/AIPG/SecretHub` | claude/secrethub-export-autotodo-e27656 | 2026-11-22 00:00 |
+| Windows | local checkout | claude/single-command-install-mcp-d97ab9 | 2026-11-30 12:55 |
+| Mac | local checkout | claude/secrethub-export-autotodo-e27656 | 2026-11-22 00:00 |
 <!-- repo-sync:machines:end -->

@@ -3,6 +3,8 @@
 body { margin: 0; min-width: 960px; min-height: 100vh; background: #0d1212; }
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
+.env-grid-row > .env-source { flex-wrap: wrap; gap: 5px; overflow-wrap: anywhere; }
+.env-source select, .env-source button { width: 100%; min-width: 0; color: inherit; background: #132621; border: 1px solid #345346; border-radius: 4px; padding: 5px; font-size: 12px; }
 .app-shell { min-height: 100vh; display: grid; grid-template-columns: 236px minmax(0, 1fr); background: radial-gradient(circle at 82% 10%, rgba(44, 92, 83, .16), transparent 28%), #0d1212; }
 .sidebar { border-right: 1px solid #26302f; padding: 26px 16px 18px; display: flex; flex-direction: column; background: rgba(13, 18, 18, .82); }
 .brand-lockup { display: flex; align-items: center; gap: 11px; padding: 0 10px 32px; }

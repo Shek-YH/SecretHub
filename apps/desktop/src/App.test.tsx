@@ -12,6 +12,67 @@ async function openApiKeyForm(user: Awaited<ReturnType<typeof import('@testing-l
 }
 
 describe('SecretHub desktop shell', () => {
+  afterEach(() => { vi.restoreAllMocks(); delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__; });
+
+  it('requires a source for duplicate names and keeps original values masked until replacement', async () => {
+    const user = (await import('@testing-library/user-event')).default.setup();
+    const saved = vi.fn();
+    render(<ProjectEnvEditor t={getTranslation('zh-CN')} project={{ id: 'project', path: 'F:/demo', display_name: 'demo' }} entries={[
+      { original_key: 'TOKEN', key: 'TOKEN', source: 'ambiguous', value: '••••••••', candidates: [{ id: 'one', name: '开发' }, { id: 'two', name: '正式' }] },
+      { original_key: 'PORT', key: 'PORT', source: 'existing', value: '••••••••' },
+    ]} onClose={() => undefined} onSaved={saved} />);
+    await user.click(screen.getByRole('button', { name: '保存 .env' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('请选择变量来源');
+    expect(saved).not.toHaveBeenCalled();
+    await user.selectOptions(screen.getByRole('combobox'), 'two');
+    expect(screen.getByLabelText('变量值 1')).toHaveAttribute('readonly');
+    await user.click(screen.getByRole('button', { name: '替换值' }));
+    expect(screen.getByLabelText('变量值 2')).toHaveValue('');
+    await user.type(screen.getByLabelText('变量值 2'), '3000');
+    await user.click(screen.getByRole('button', { name: '保存 .env' }));
+    expect(saved).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the full list after a refresh during search and ignores an older response', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let resolveInitial!: (items: Awaited<ReturnType<typeof backend.list>>) => void;
+    const initial = new Promise<Awaited<ReturnType<typeof backend.list>>>((resolve) => { resolveInitial = resolve; });
+    const makeSecret = (id: string, name: string) => ({ id, name, provider_id: 'openai', env_key: `${id.toUpperCase()}_KEY`, description: '', tags: [], status: 'valid', value_type: 'api_key', category: 'ai', scope: 'global', favorite: false, archived: false, model_id: '', model_env_key: '', endpoint_url: '', endpoint_env_key: '', models_synced_at: 0, models_sync_status: '', created_at: 1, updated_at: 1, validated_at: 1 });
+    const fresh = makeSecret('fresh', 'Fresh Key');
+    const stale = makeSecret('stale', 'Stale Key');
+    const list = vi.spyOn(backend, 'list').mockImplementationOnce(() => initial).mockResolvedValueOnce([fresh]);
+    vi.spyOn(backend, 'status').mockResolvedValue({ initialized: true, unlocked: true });
+    vi.spyOn(backend, 'audit').mockResolvedValue([]);
+    vi.spyOn(backend, 'validateMany').mockImplementation(async (onlyStale = false) => onlyStale ? [] : [{ id: 'openai-main', status: 'valid', models_sync_status: '' }]);
+    render(<App />);
+    const user = (await import('@testing-library/user-event')).default.setup();
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    await user.type(screen.getByRole('textbox', { name: '搜索凭据、服务商或标签' }), 'OpenAI');
+    await user.click(screen.getByRole('button', { name: /API key/ }));
+    await user.click(await screen.findByRole('button', { name: /一键检测 API Key/ }));
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await act(async () => { resolveInitial([stale]); });
+    await user.clear(screen.getByRole('textbox', { name: '搜索凭据、服务商或标签' }));
+    expect(await screen.findByText('Fresh Key')).toBeInTheDocument();
+    expect(screen.queryByText('Stale Key')).not.toBeInTheDocument();
+    expect(list.mock.calls).toEqual([[''], ['']]);
+  });
+
+  it('does not restore secrets when a pending refresh completes after auto-lock', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let resolveList!: (items: Awaited<ReturnType<typeof backend.list>>) => void;
+    const list = vi.spyOn(backend, 'list').mockReturnValue(new Promise((resolve) => { resolveList = resolve; }));
+    vi.spyOn(backend, 'status').mockResolvedValue({ initialized: true, unlocked: true });
+    vi.spyOn(backend, 'audit').mockResolvedValue([]);
+    vi.spyOn(backend, 'validateMany').mockResolvedValue([]);
+    render(<App />);
+    await waitFor(() => expect(list).toHaveBeenCalled());
+    act(() => { window.dispatchEvent(new Event(AUTO_LOCK_EVENT)); });
+    await act(async () => { resolveList([{ id: 'stale', name: 'Stale Key', provider_id: 'openai', env_key: 'STALE_KEY', description: '', tags: [], status: 'valid', value_type: 'api_key', category: 'ai', scope: 'global', favorite: false, archived: false, model_id: '', model_env_key: '', endpoint_url: '', endpoint_env_key: '', models_synced_at: 0, models_sync_status: '', created_at: 1, updated_at: 1, validated_at: 1 }]); });
+    expect(screen.getByRole('heading', { name: '解锁 SecretHub' })).toBeInTheDocument();
+    expect(screen.queryByText('Stale Key')).not.toBeInTheDocument();
+  });
+
   it('drops to the unlock screen with a notice and closes open forms when the vault auto-locks', async () => {
     render(<App />);
     const user = (await import('@testing-library/user-event')).default.setup();

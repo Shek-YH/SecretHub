@@ -187,6 +187,9 @@ with the exact `project_path` and:
   - Secret variables (`secret: true`) never carry a value. Refer to them by
     variable name only (for example `process.env.SSH_PASSWORD`) and never
     inline a value in code, scripts or configuration files.
+  - For a large group, call `secrethub_get_group_variables` with its ID and
+    follow `nextOffset` until `hasMore` is false. This gives you every variable
+    without relying on one oversized catalog response.
 
 If the tool returns an error (unknown, archived or value-less secret; no known
 base URL), fix the bindings with the user instead of retrying blindly. When one

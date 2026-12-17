@@ -23,6 +23,13 @@ database.exec(`INSERT INTO secrets VALUES ('secret-card', 'Hidden Salary Card', 
   INSERT INTO secret_payloads VALUES ('secret-card', X'0D0E0F'), ('secret-note', X'0D0E0F'), ('secret-login', X'0D0E0F'), ('secret-legacy-url', X'0D0E0F');
   INSERT INTO provider_models VALUES ('secret-card', 'hidden-vision-model', '', '[]', '[]', '["chat","vision","video_gen"]', 'provider', 5);
   INSERT INTO profiles VALUES ('profile-mixed', 'Mixed Profile', '', 1); INSERT INTO profile_secrets VALUES ('profile-mixed', 'secret-model', 0), ('profile-mixed', 'secret-card', 1);`);
+const insertPagedSecret = database.prepare(`INSERT INTO secrets VALUES (?, ?, 'generic', ?, 'unknown', '[]', 'token', 'other', 'global', 0, 0, '', '', '', '', 0)`);
+for (let index = 0; index < 60; index += 1) insertPagedSecret.run(`paged-${index}`, `Paged Entry ${String(index).padStart(2, '0')} ${'n'.repeat(400)}`, `PAGED_${index}`);
+insertPagedSecret.run('paged-huge', `Huge Single Paged Entry ${'h'.repeat(30_000)}`, 'PAGED_HUGE');
+database.exec(`ALTER TABLE secrets ADD COLUMN ai_values INTEGER NOT NULL DEFAULT 1;
+  CREATE TABLE group_variables (secret_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, secret INTEGER NOT NULL, plain_value TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '');
+  INSERT INTO secrets (id, name, provider_id, env_key, status, tags_json, value_type, category, scope, favorite, archived, model_id, model_env_key, endpoint_url, endpoint_env_key, updated_at, ai_values) VALUES ('group-fixture', 'Server config', 'group', '', 'unknown', '[]', 'env_group', 'server', 'project', 0, 0, '', '', '', '', 0, 1);
+  INSERT INTO group_variables VALUES ('group-fixture', 0, 'HOST', 0, 'example.local', 'Server hostname'), ('group-fixture', 1, 'PASSWORD', 1, 'NEVER_LEAK_THIS', 'Server password');`);
 database.close();
 const messages = [
   { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } } },
@@ -62,21 +69,49 @@ const messages = [
   { jsonrpc: '2.0', id: 34, method: 'tools/call', params: { name: 'secrethub_request_import', arguments: { paths: [directory, join(directory, 'one.env')], response_format: 'json' } } },
   { jsonrpc: '2.0', id: 35, method: 'tools/call', params: { name: 'secrethub_request_import', arguments: { paths: ['relative/folder'], response_format: 'json' } } },
   { jsonrpc: '2.0', id: 36, method: 'tools/call', params: { name: 'secrethub_get_import_status', arguments: { request_id: 'import-../x', response_format: 'json' } } },
+  { jsonrpc: '2.0', id: 37, method: 'tools/call', params: { name: 'secrethub_list_secret_catalog', arguments: { response_format: 'json', limit: 100, offset: 5 } } },
+  { jsonrpc: '2.0', id: 38, method: 'tools/call', params: { name: 'secrethub_search_secrets', arguments: { query: 'Paged Entry', response_format: 'json', limit: 100, offset: 7 } } },
+  { jsonrpc: '2.0', id: 39, method: 'tools/call', params: { name: 'secrethub_search_secrets', arguments: { query: 'Huge Single Paged Entry', response_format: 'json', limit: 100, offset: 0 } } },
+  { jsonrpc: '2.0', id: 40, method: 'tools/call', params: { name: 'secrethub_list_secret_catalog', arguments: { response_format: 'markdown', limit: 100, offset: 5 } } },
+  { jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'secrethub_get_group_variables', arguments: { secret_id: 'group-fixture', limit: 1, offset: 0, response_format: 'json' } } },
 ];
 const result = spawnSync(serverCommand, serverArgs, { cwd: new URL('..', import.meta.url), input: `${messages.map((message) => JSON.stringify(message)).join('\n')}\n`, encoding: 'utf8', env: { ...process.env, SECRETHUB_DB_PATH: databasePath, SECRETHUB_PLAN_DIR: planDirectory, SECRETHUB_RESULT_DIR: resultDirectory } });
 try {
   assert.equal(result.status, 0, result.stderr);
   const responses = result.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
   const tools = responses.find((response) => response.id === 2).result.tools;
-  assert.equal(tools.length, 28);
+  assert.equal(tools.length, 29);
   if (exePath) assert.equal(/ExperimentalWarning/.test(result.stderr), false, 'sea exe must not print the sqlite warning');
   assert.ok(tools.some((tool) => tool.name === 'secrethub_list_secret_catalog'));
+  assert.ok(tools.some((tool) => tool.name === 'secrethub_get_group_variables'));
+  const groupPage = responses.find((response) => response.id === 41).result.structuredContent;
+  assert.deepEqual(groupPage, { found: true, id: 'group-fixture', total: 2, count: 1, offset: 0, items: [{ name: 'HOST', secret: false, description: 'Server hostname', value: 'example.local' }], hasMore: true, nextOffset: 1 });
+  assert.equal(JSON.stringify(groupPage).includes('NEVER_LEAK_THIS'), false);
   assert.ok(tools.some((tool) => tool.name === 'secrethub_prepare_project_env'));
   const catalogResponse = responses.find((response) => response.id === 3);
   const item = catalogResponse.result.structuredContent.items[0];
   assert.deepEqual(item, { id: 'secret-fixture', name: 'Fixture Metadata', provider: 'generic', envKey: 'FIXTURE_KEY', status: 'unknown', tags: ['test'], hasValue: true, valueType: 'token', category: 'other', scope: 'global', favorite: false, archived: false, modelId: '', modelEnvKey: '', endpointUrl: 'https://example.invalid', endpointEnvKey: 'GENERIC_BASE_URL' });
   assert.equal(Object.hasOwn(item, 'value'), false);
   assert.equal(JSON.stringify(catalogResponse).includes('010203'), false);
+  for (const id of [37, 38]) {
+    const result = responses.find((response) => response.id === id).result;
+    const page = result.structuredContent;
+    assert.ok(page.count < 60);
+    assert.equal(page.items.length, page.count);
+    assert.equal(page.offset, id === 37 ? 5 : 7);
+    assert.equal(page.hasMore, true);
+    assert.equal(page.nextOffset, page.offset + page.count);
+    assert.deepEqual(JSON.parse(result.content[0].text), page);
+  }
+  const hugeItemResponse = responses.find((response) => response.id === 39).result;
+  assert.equal(hugeItemResponse.structuredContent.count, 1);
+  assert.ok(hugeItemResponse.content[0].text.length > 25_000);
+  assert.deepEqual(JSON.parse(hugeItemResponse.content[0].text), hugeItemResponse.structuredContent);
+  const markdownPage = responses.find((response) => response.id === 40).result;
+  const markdownJson = markdownPage.content[0].text.match(/^# SecretHub\n\n```json\n([\s\S]*)\n```$/)?.[1];
+  assert.ok(markdownJson);
+  assert.deepEqual(JSON.parse(markdownJson), markdownPage.structuredContent);
+  assert.equal(markdownPage.structuredContent.items.length, markdownPage.structuredContent.count);
   assert.ok(tools.some((tool) => tool.name === 'secrethub_find_models'));
   const found = responses.find((response) => response.id === 5).result.structuredContent;
   assert.deepEqual(found.results[0].candidates.map((c) => [c.modelId, c.assumed]), [['vision-model', false], ['plain-model', true]]);

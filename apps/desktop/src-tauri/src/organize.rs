@@ -11,7 +11,7 @@
 //! counts and reason codes, never values.
 
 use crate::import::PlannedSecret;
-use crate::import_flow::{same_name, snapshot, unique_name, Snapshot};
+use crate::import_flow::{same_name, snapshot_for_types, unique_name};
 use crate::mask::{self, Inspection, Inspections};
 use crate::queue;
 use crate::scan;
@@ -570,7 +570,7 @@ impl Applier<'_> {
         variables: Vec<Resolved>,
         result: &mut ItemResult,
     ) -> Result<(), String> {
-        let snap = snapshot(self.vault)?;
+        let snap = snapshot_for_types(self.vault, &["env_group"])?;
         let Some(existing) = snap.groups.iter().find(|g| same_name(&g.name, name)) else {
             self.new_group(name, category, notes, &variables)?;
             self.counts.created_groups += 1;
@@ -614,7 +614,7 @@ impl Applier<'_> {
         result: &mut ItemResult,
     ) -> Result<(), String> {
         let dated = format!("{name}（AI 导入 {}）", self.date);
-        let snap = snapshot(self.vault)?;
+        let snap = snapshot_for_types(self.vault, &["env_group"])?;
         let mut leftover = Vec::new();
         match snap.groups.iter().find(|g| same_name(&g.name, &dated)) {
             None => leftover = variables,
@@ -642,8 +642,7 @@ impl Applier<'_> {
             }
         }
         if !leftover.is_empty() {
-            let taken = snapshot(self.vault)?.names;
-            let unique = unique_name(&dated, &taken);
+            let unique = unique_name(&dated, &snap.names);
             self.new_group(&unique, category, "", &leftover)?;
             self.counts.saved_separately += leftover.len();
             result.saved_separately += leftover.len();
@@ -727,7 +726,7 @@ impl Applier<'_> {
             source_keys: Vec::new(),
         };
         let write = || -> Result<bool, String> {
-            let snap = snapshot(self.vault)?;
+            let snap = snapshot_for_types(self.vault, &["api_key", "dev_secret"])?;
             // Guard rail 2: the same value is never stored twice; a different one is kept next to it.
             if snap
                 .keys
@@ -782,7 +781,7 @@ impl Applier<'_> {
             return;
         }
         let write = || -> Result<bool, String> {
-            let snap = snapshot(self.vault)?;
+            let snap = snapshot_for_types(self.vault, &["login"])?;
             let same = snap.typed.iter().any(|existing| {
                 existing.metadata.value_type == "login"
                     && fields
@@ -827,7 +826,7 @@ impl Applier<'_> {
             return;
         }
         let write = || -> Result<bool, String> {
-            let snap: Snapshot = snapshot(self.vault)?;
+            let snap = snapshot_for_types(self.vault, &["note"])?;
             if snap.typed.iter().any(|existing| {
                 existing.metadata.value_type == "note" && existing.fields.get("body") == Some(&body)
             }) {

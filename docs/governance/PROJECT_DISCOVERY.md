@@ -2,14 +2,14 @@
 
 ## Current state
 
-- Project root: `F:\CCPJ\SecretHub`
-- Initial state: PRD only; no Git repository, source code, tests, package metadata or UI prototype.
-- Host tools: Node.js 24.11.0, npm 11.6.1, Git 2.53.0, Rust/Cargo 1.98.1 installed during bootstrap.
+- Project root: this checkout.
+- Current implementation: Tauri desktop application (React/TypeScript + Rust), local SQLite vault, MCP sidecar, CLI, Windows installer and project-specific agent skills.
+- Repository history includes development-only handoff and design records; review them separately before publishing.
 - Target: Windows 11 first, macOS later.
 
 ## Execution mode
 
-`constrained-single-agent`; no child-agent execution evidence is available in this environment. Each work item has separate implementation and verification evidence.
+`single-maintainer with AI assistance`; keep release, installation, security and cross-platform acceptance evidence separate.
 
 ## Complexity
 
@@ -17,4 +17,4 @@
 
 ## Real resources
 
-No login, private credential, real provider key or external account is needed for synthetic development. Real provider validation and manual Windows installation acceptance remain later readiness gates.
+No login, private credential or real provider key is needed for synthetic development. Clean-machine Windows and macOS installation acceptance remain separate release gates.

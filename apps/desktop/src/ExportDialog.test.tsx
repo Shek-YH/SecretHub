@@ -20,7 +20,7 @@ function mock(rows: ExportRow[] = [row('SSH_HOST', 'new')]) {
   return {
     group: vi.spyOn(backend, 'groupPublic').mockResolvedValue({ variables: [{ name: 'SSH_HOST', secret: false, value: 'h' }, { name: 'SSH_PASSWORD', secret: true }, { name: 'SSH_PORT', secret: false, value: '22' }], hasNotes: false, aiValues: true }),
     projects: vi.spyOn(backend, 'projects').mockResolvedValue(Array.from({ length: 10 }, (_, index) => ({ id: `p${index}`, path: `C:\\work\\project${index}`, display_name: `project${index}`, last_used_at: 100 - index }))),
-    preview: vi.spyOn(backend, 'exportPreviewV2').mockResolvedValue({ rows }),
+    preview: vi.spyOn(backend, 'exportPreviewV2').mockResolvedValue({ rows, revision: 'test-revision' }),
     apply: vi.spyOn(backend, 'exportApplyV2').mockResolvedValue({ written: ['SSH_HOST'], skipped: [] }),
     save: vi.spyOn(backend, 'saveProfile').mockResolvedValue(undefined),
     choose: vi.spyOn(backend, 'chooseFolder').mockResolvedValue('C:\\work\\chosen'),
@@ -89,8 +89,28 @@ describe('export dialog', () => {
     await waitFor(() => expect(mocks.preview.mock.calls.at(-1)![0].skipKeys).toEqual(['SSH_PORT']));
     await user.click(screen.getByRole('button', { name: '写入 .env' }));
     await waitFor(() => expect(mocks.apply).toHaveBeenCalledTimes(1));
+    expect(mocks.apply.mock.calls[0][1]).toBe('test-revision');
     expect(mocks.apply.mock.calls[0][0]).toEqual({ directory: 'C:\\p', selections: [{ secretId: 'g1' }], skipKeys: ['SSH_PORT'] });
     expect(await screen.findByText('已写入 1 个变量，跳过 0 个')).toBeInTheDocument();
+  });
+
+  it('requires another preview after a rejected write and submits its new revision', async () => {
+    const mocks = mock();
+    mocks.apply.mockRejectedValueOnce('project file changed');
+    const { user, onExported } = open({ selectedIds: ['g1'] });
+    await user.click((await screen.findAllByRole('button', { name: /^project0$/ }))[0]);
+    const write = screen.getByRole('button', { name: '写入 .env' });
+    await waitFor(() => expect(write).toBeEnabled());
+    await user.click(write);
+    expect(await screen.findByRole('alert')).toHaveTextContent('project file changed');
+    expect(write).toBeDisabled();
+    expect(onExported).not.toHaveBeenCalled();
+    mocks.preview.mockResolvedValue({ rows: [row('SSH_HOST', 'overwrite')], revision: 'updated' });
+    await user.click(screen.getByRole('button', { name: '预览 .env' }));
+    await waitFor(() => expect(write).toBeEnabled());
+    await user.click(write);
+    expect(mocks.apply.mock.calls[1][1]).toBe('updated');
+    expect(onExported).toHaveBeenCalledTimes(1);
   });
 
   it('blocks the write while two items produce the same name', async () => {
@@ -109,6 +129,30 @@ describe('export dialog', () => {
     await user.type(screen.getByPlaceholderText('项目文件夹路径'), 'C:\\p');
     await user.click(screen.getByRole('button', { name: '取消选择 Fake OpenAI' }));
     await waitFor(() => expect(mocks.preview.mock.calls.at(-1)![0].selections).toEqual([{ secretId: 'g1' }]));
+  });
+
+  it('blocks partial preview, profile save, and writing when a selected ID is missing', async () => {
+    const mocks = mock();
+    const { user } = open({ selectedIds: ['k1', 'missing-id'] });
+    expect(await screen.findByRole('alert')).toHaveTextContent('missing-id');
+    await user.type(screen.getByPlaceholderText('项目文件夹路径'), 'C:\\p');
+    expect(screen.getByRole('button', { name: '写入 .env' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '存为方案' })).toBeDisabled();
+    await waitFor(() => expect(mocks.preview).not.toHaveBeenCalled());
+    expect(mocks.apply).not.toHaveBeenCalled();
+    expect(mocks.save).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '取消选择 missing-id' }));
+    await waitFor(() => expect(mocks.preview).toHaveBeenCalled());
+  });
+
+  it('refuses to silently drop a missing profile variable', async () => {
+    const mocks = mock();
+    const { user } = open({ initialVariables: { g1: ['SSH_PORT', 'OLD_HOST'] } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Fake server: OLD_HOST');
+    await user.click(screen.getByRole('button', { name: '选择项目目录' }));
+    expect(screen.getByRole('button', { name: '写入 .env' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '存为方案' })).toBeDisabled();
+    expect(mocks.preview).not.toHaveBeenCalled();
   });
 
   it('saves the current selection, including the variable subset, as a profile', async () => {

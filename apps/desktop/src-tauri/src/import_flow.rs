@@ -243,9 +243,6 @@ pub(crate) struct ExistingGroup {
 }
 
 pub(crate) struct ExistingKey {
-    id: String,
-    provider_id: String,
-    env_key: String,
     pub(crate) value: String,
     metadata: SecretMetadata,
 }
@@ -265,49 +262,84 @@ pub(crate) struct Snapshot {
     pub(crate) names: Vec<String>,
 }
 
-pub(crate) fn snapshot(vault: &VaultService) -> Result<Snapshot, String> {
-    let metadata = vault.list_metadata().map_err(|e| e.to_string())?;
-    let mut groups = Vec::new();
-    let mut keys = Vec::new();
-    let mut typed = Vec::new();
-    for item in &metadata {
-        match item.value_type.as_str() {
-            "login" | "bank_card" | "note" => {
-                if let Ok(fields) = vault.read_item_fields(&item.id) {
-                    typed.push(ExistingTyped {
-                        id: item.id.clone(),
-                        fields,
-                        metadata: item.clone(),
-                    });
-                }
+#[cfg(test)]
+fn snapshot(vault: &VaultService) -> Result<Snapshot, String> {
+    snapshot_for_types(
+        vault,
+        &[
+            "env_group",
+            "api_key",
+            "dev_secret",
+            "login",
+            "bank_card",
+            "note",
+        ],
+    )
+}
+
+fn snapshot_for_session(vault: &VaultService, session: &Session) -> Result<Snapshot, String> {
+    let mut types = Vec::new();
+    for item in &session.items {
+        let item_types: &[&str] = match &item.data {
+            ItemData::Group(_) => &["env_group"],
+            ItemData::ApiKey(_) => &["api_key", "dev_secret"],
+            ItemData::Extra(extra) => std::slice::from_ref(&extra.kind),
+        };
+        for item_type in item_types {
+            if !types.contains(item_type) {
+                types.push(*item_type);
             }
-            "env_group" => groups.push(ExistingGroup {
-                id: item.id.clone(),
-                name: item.name.clone(),
-                variables: vault
-                    .group_values(&item.id, None)
-                    .map_err(|e| e.to_string())?,
-            }),
-            "api_key" | "dev_secret" => {
-                if let Ok(value) = vault.read_secret(&item.id) {
-                    keys.push(ExistingKey {
-                        id: item.id.clone(),
-                        provider_id: item.provider_id.clone(),
-                        env_key: item.env_key.clone(),
-                        value,
-                        metadata: item.clone(),
-                    });
-                }
-            }
-            _ => {}
         }
     }
-    Ok(Snapshot {
-        groups,
-        keys,
-        typed,
-        names: metadata.into_iter().map(|item| item.name).collect(),
-    })
+    snapshot_for_types(vault, &types)
+}
+
+pub(crate) fn snapshot_for_types(
+    vault: &VaultService,
+    relevant_types: &[&str],
+) -> Result<Snapshot, String> {
+    let mut snapshot = Snapshot {
+        groups: Vec::new(),
+        keys: Vec::new(),
+        typed: Vec::new(),
+        names: vault
+            .list_secret_names()
+            .map_err(|error| error.to_string())?,
+    };
+    vault
+        .visit_import_metadata(relevant_types, |item, key_value| {
+            match item.value_type.as_str() {
+                "login" | "bank_card" | "note" => {
+                    if let Ok(fields) = vault.read_item_fields(&item.id) {
+                        snapshot.typed.push(ExistingTyped {
+                            id: item.id.clone(),
+                            fields,
+                            metadata: item,
+                        });
+                    }
+                }
+                "env_group" => {
+                    let variables = vault.group_values(&item.id, None)?;
+                    snapshot.groups.push(ExistingGroup {
+                        id: item.id,
+                        name: item.name,
+                        variables,
+                    });
+                }
+                "api_key" | "dev_secret" => {
+                    if let Some(value) = key_value {
+                        snapshot.keys.push(ExistingKey {
+                            value,
+                            metadata: item,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(snapshot)
 }
 
 pub(crate) fn same_name(left: &str, right: &str) -> bool {
@@ -599,9 +631,9 @@ fn compare_key(snapshot: &Snapshot, planned: &PlannedSecret) -> KeyMatch {
         return KeyMatch::SameValue;
     }
     match snapshot.keys.iter().position(|key| {
-        key.provider_id == planned.provider_id
+        key.metadata.provider_id == planned.provider_id
             && !planned.env_key.is_empty()
-            && key.env_key == planned.env_key
+            && key.metadata.env_key == planned.env_key
     }) {
         Some(index) => KeyMatch::Differs(index),
         None => KeyMatch::New,
@@ -628,7 +660,7 @@ pub fn review(
     session_id: &str,
     registry: &[ProviderDefinition],
 ) -> Result<ReviewDto, String> {
-    let snapshot = snapshot(vault)?;
+    let snapshot = snapshot_for_session(vault, session)?;
     let defaults = ImportDecisions::default();
     let mut out = Vec::new();
     for (index, item) in session.items.iter().enumerate() {
@@ -778,7 +810,7 @@ pub fn apply(
     session: &Session,
     decisions: &ImportDecisions,
 ) -> Result<ImportOutcome, String> {
-    let mut snapshot = snapshot(vault)?;
+    let mut snapshot = snapshot_for_session(vault, session)?;
     let mut outcome = ImportOutcome::default();
     let mut taken_names = snapshot.names.clone();
 
@@ -803,7 +835,7 @@ pub fn apply(
                 let target = &snapshot.keys[existing];
                 vault
                     .update_secret_with_attributes(
-                        &target.id,
+                        &target.metadata.id,
                         NewSecretInput {
                             name: target.metadata.name.clone(),
                             provider_id: target.metadata.provider_id.clone(),
@@ -1387,6 +1419,185 @@ mod tests {
 
     fn registry() -> Vec<ProviderDefinition> {
         crate::catalog::effective_registry()
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run explicitly with --release and --nocapture"]
+    fn benchmark_bulk_key_import() {
+        use std::time::{Duration, Instant};
+
+        fn measure<T>(samples: &mut Vec<Duration>, work: impl FnOnce() -> T) -> T {
+            let started = Instant::now();
+            let result = work();
+            samples.push(started.elapsed());
+            result
+        }
+
+        fn key_input(name: String, value: String, env_key: String) -> NewSecretInput {
+            NewSecretInput {
+                name,
+                provider_id: "benchmark".into(),
+                env_key,
+                description: String::new(),
+                tags: Vec::new(),
+                value,
+            }
+        }
+
+        const BATCH_SIZE: usize = 50;
+        const WARMUPS: usize = 3;
+        const SAMPLES: usize = 25;
+        let mut items = vec![Item {
+            id: "source-group".into(),
+            source: "synthetic".into(),
+            data: ItemData::Group(GroupCand {
+                name: "Synthetic source".into(),
+                category: String::new(),
+                variables: Vec::new(),
+                notes: String::new(),
+            }),
+        }];
+        for index in 0..BATCH_SIZE {
+            items.push(Item {
+                id: format!("key-{index}"),
+                source: "synthetic".into(),
+                data: ItemData::ApiKey(ApiKeyCand {
+                    planned: PlannedSecret {
+                        name: format!("Incoming key {index}"),
+                        provider_id: "benchmark".into(),
+                        env_key: format!("INCOMING_KEY_{index}"),
+                        value: format!("synthetic-incoming-value-{index:064}"),
+                        provider_credential: true,
+                        endpoint_url: String::new(),
+                        endpoint_env_key: String::new(),
+                        model_id: String::new(),
+                        model_env_key: String::new(),
+                        source_keys: Vec::new(),
+                    },
+                    group_item: 0,
+                    group_vars: Vec::new(),
+                }),
+            });
+        }
+        let session = Session {
+            request_id: None,
+            items,
+            skipped: Vec::new(),
+        };
+        let decisions = ImportDecisions {
+            items: vec![decision("source-group", |decision| {
+                decision.include = false
+            })],
+        };
+        let candidates: Vec<_> = session
+            .items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::ApiKey(key) => Some(&key.planned),
+                _ => None,
+            })
+            .collect();
+        let registry = registry();
+
+        for (key_count, note_count) in [(100, 0), (100, 9_900), (10_000, 0)] {
+            let data = tempfile::tempdir().unwrap();
+            let vault = vault(data.path());
+            for index in 0..key_count {
+                vault
+                    .create_secret(key_input(
+                        format!("Existing key {index}"),
+                        format!("synthetic-existing-value-{index:064}"),
+                        format!("EXISTING_KEY_{index}"),
+                    ))
+                    .unwrap();
+            }
+            for index in 0..note_count {
+                vault
+                    .create_item(NewItem {
+                        item_type: "note".into(),
+                        name: format!("Existing note {index}"),
+                        fields: BTreeMap::from([("body".into(), "Synthetic note ".repeat(16))]),
+                        tags: Vec::new(),
+                        favorite: false,
+                        dev_use: false,
+                        env_key: String::new(),
+                    })
+                    .unwrap();
+            }
+
+            let mut full = Vec::new();
+            let mut scoped = Vec::new();
+            let mut compare = Vec::new();
+            let mut preview = Vec::new();
+            let mut submit = Vec::new();
+            for sample in 0..WARMUPS + SAMPLES {
+                let (full_snapshot, scoped_snapshot) = if sample % 2 == 0 {
+                    (
+                        measure(&mut full, || snapshot(&vault).unwrap()),
+                        measure(&mut scoped, || {
+                            snapshot_for_session(&vault, &session).unwrap()
+                        }),
+                    )
+                } else {
+                    let scope = measure(&mut scoped, || {
+                        snapshot_for_session(&vault, &session).unwrap()
+                    });
+                    (measure(&mut full, || snapshot(&vault).unwrap()), scope)
+                };
+                assert_eq!(full_snapshot.typed.len(), note_count);
+                assert_eq!(scoped_snapshot.names, full_snapshot.names);
+                assert!(scoped_snapshot.typed.is_empty());
+                assert_eq!(scoped_snapshot.keys.len(), key_count);
+                drop(full_snapshot);
+                let new_count = measure(&mut compare, || {
+                    candidates
+                        .iter()
+                        .filter(|planned| {
+                            matches!(compare_key(&scoped_snapshot, planned), KeyMatch::New)
+                        })
+                        .count()
+                });
+                assert_eq!(new_count, BATCH_SIZE);
+                drop(scoped_snapshot);
+
+                let dto = measure(&mut preview, || {
+                    review(&vault, &session, "benchmark", &registry).unwrap()
+                });
+                assert_eq!(dto.items.len(), BATCH_SIZE + 1);
+                assert!(dto
+                    .items
+                    .iter()
+                    .skip(1)
+                    .all(|item| item.dedupe.state == "new"));
+                let result = measure(&mut submit, || apply(&vault, &session, &decisions).unwrap());
+                assert_eq!(result.added.len(), BATCH_SIZE);
+                assert_eq!(result.api_key_ids.len(), BATCH_SIZE);
+                for (id, planned) in result.api_key_ids.iter().zip(&candidates) {
+                    assert_eq!(vault.read_secret(id).unwrap(), planned.value);
+                    assert!(vault.delete_secret(id).unwrap());
+                }
+            }
+
+            println!("keys={key_count} notes={note_count} batch={BATCH_SIZE} samples={SAMPLES}");
+            for (stage, mut times) in [
+                ("snapshot_full", full),
+                ("snapshot_scoped", scoped),
+                ("compare_keys", compare),
+                ("review", preview),
+                ("apply", submit),
+            ] {
+                let times = &mut times[WARMUPS..];
+                times.sort_unstable();
+                let percentile = |percent: usize| {
+                    times[(times.len() * percent).div_ceil(100) - 1].as_secs_f64() * 1_000.0
+                };
+                println!(
+                    "{stage:16} p50={:8.3} ms p95={:8.3} ms",
+                    percentile(50),
+                    percentile(95)
+                );
+            }
+        }
     }
 
     /// 服务器A: a .env with a duplicate key, a provider key and free text, plus a key file.

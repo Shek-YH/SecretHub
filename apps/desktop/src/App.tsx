@@ -106,6 +106,7 @@ export function App() {
   
   const [sortMode, setSortMode] = useState<'updated' | 'usage' | 'name'>('updated');
   const [usageCounts, setUsageCounts] = useState<Record<string, number>>(demoUsageCounts);
+  const secretsRefreshId = useRef(0);
   const t = getTranslation(locale);
   const selected = secrets.find((secret) => secret.id === selectedId) ?? null;
   useEffect(() => { setActionMessage(''); setValidationMessage(''); setModelMessage(''); }, [selectedId]);
@@ -148,17 +149,20 @@ export function App() {
   }, [activeNav, categoryFilter, favoriteOnly, includeArchived, query, secrets, sortMode, statusFilter, usageCounts]);
   // Personal items (bank cards, notes, ordinary logins) can never be exported, so they are not selectable.
   const exportable = filtered.filter(isAiVisible);
-  const allVisibleSelected = exportable.length > 0 && exportable.every((secret) => selectedIds.includes(secret.id));
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allVisibleSelected = exportable.length > 0 && exportable.every((secret) => selectedIdSet.has(secret.id));
 
-  async function refreshSecrets(search = query) {
+  async function refreshSecrets() {
     if (!isTauriRuntime()) return;
+    const refreshId = ++secretsRefreshId.current;
     try {
-      const [items, audit] = await Promise.all([backend.list(search), backend.audit()]);
+      const [items, audit] = await Promise.all([backend.list(''), backend.audit()]);
+      if (refreshId !== secretsRefreshId.current) return;
       const counts = audit.reduce<Record<string, number>>((result, event) => { if (event.operation === 'env_exported' && event.secret_id) result[event.secret_id] = (result[event.secret_id] ?? 0) + 1; return result; }, {});
       setUsageCounts(counts);
       setSecrets(items.map((secret) => ({ id: secret.id, name: secret.name, envKey: secret.env_key, provider: secret.provider_id, description: secret.description, tags: secret.tags, status: secret.status === 'valid' ? 'valid' : secret.status, updated: '', updatedAt: secret.updated_at, validatedAt: secret.validated_at, valueType: secret.value_type, category: secret.category, scope: secret.scope, favorite: secret.favorite, archived: secret.archived, modelId: secret.model_id, modelEnvKey: secret.model_env_key, endpointUrl: secret.endpoint_url, endpointEnvKey: secret.endpoint_env_key, modelsSyncedAt: secret.models_synced_at, modelsSyncStatus: secret.models_sync_status, subtitle: secret.subtitle ?? '', devUse: secret.dev_use ?? false, aiValues: secret.ai_values ?? true })));
       setRuntimeError(null);
-    } catch (error) { setRuntimeError(String(error)); }
+    } catch (error) { if (refreshId === secretsRefreshId.current) setRuntimeError(String(error)); }
   }
 
   // Provider templates come from the effective catalog in the desktop app; demo/test mode keeps the static import.
@@ -180,7 +184,7 @@ export function App() {
   // Any backend call that hits the idle auto-lock drops back to the unlock screen
   // and discards open forms (they may hold a plaintext value).
   useEffect(() => {
-    const onAutoLock = () => { setVaultStatus({ initialized: true, unlocked: false }); setSecrets([]); setShowForm(false); setEditingSecret(null); setAddStep(null); setEditFields({}); setShowExport(false); setReviewPlan(null); setReviewCaps(null); setRuntimeError(null); setAutoLocked(true); };
+    const onAutoLock = () => { secretsRefreshId.current += 1; setVaultStatus({ initialized: true, unlocked: false }); setSecrets([]); setShowForm(false); setEditingSecret(null); setAddStep(null); setEditFields({}); setShowExport(false); setReviewPlan(null); setReviewCaps(null); setRuntimeError(null); setAutoLocked(true); };
     window.addEventListener(AUTO_LOCK_EVENT, onAutoLock);
     return () => window.removeEventListener(AUTO_LOCK_EVENT, onAutoLock);
   }, []);
@@ -256,7 +260,7 @@ export function App() {
     setActiveNav('all');
     const first = notice.secretIds?.[0];
     if (first) setSelectedId(first);
-    void refreshSecrets('');
+    void refreshSecrets();
   }
 
   async function dismissAiNotice(notice: AiImportNotice) {
@@ -406,8 +410,8 @@ export function App() {
   }
 
   function toggleSelectAllVisible() {
-    const visibleIds = exportable.map((secret) => secret.id);
-    setSelectedIds((current) => allVisibleSelected ? current.filter((id) => !visibleIds.includes(id)) : Array.from(new Set([...current, ...visibleIds])));
+    const visibleIds = new Set(exportable.map((secret) => secret.id));
+    setSelectedIds((current) => allVisibleSelected ? current.filter((id) => !visibleIds.has(id)) : Array.from(new Set([...current, ...visibleIds])));
   }
 
   function openAdd() { setEditingSecret(null); setCredentialPreset(null); setAddStep('picker'); }
@@ -569,7 +573,7 @@ export function App() {
               <section className="list-panel" aria-label={t.list.title}>
                 <div className="panel-heading"><div><span className="section-kicker">CATALOG / 04</span><h2>{t.list.title}</h2></div><button className="icon-button" onClick={openAdd} aria-label={t.header.add}>+</button></div>
                 <div className="secret-list">
-                  {filtered.length === 0 ? <div className="empty-state"><div className="empty-orbit" /><strong>{query ? t.list.searchEmpty : t.list.empty}</strong><span>{t.security.warning}</span></div> : filtered.map((secret) => <SecretRow key={secret.id} secret={secret} selected={selected?.id === secret.id} checked={selectedIds.includes(secret.id)} t={t} onClick={() => setSelectedId(secret.id)} onToggle={() => toggleSelected(secret.id)} />)}
+                  {filtered.length === 0 ? <div className="empty-state"><div className="empty-orbit" /><strong>{query ? t.list.searchEmpty : t.list.empty}</strong><span>{t.security.warning}</span></div> : filtered.map((secret) => <SecretRow key={secret.id} secret={secret} selected={selected?.id === secret.id} checked={selectedIdSet.has(secret.id)} t={t} onClick={() => setSelectedId(secret.id)} onToggle={() => toggleSelected(secret.id)} />)}
                 </div>
                 <div className="list-footer"><span>{secrets.length} {t.list.title.toLowerCase()}</span><span className="live-indicator"><i />{t.list.active}</span></div>
               </section>
@@ -774,21 +778,70 @@ function ProjectsPanel({ t }: { t: ReturnType<typeof getTranslation> }) {
   const [projects, setProjects] = useState<Array<{ id: string; path: string; display_name: string; last_used_at?: number }>>([]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [editingProject, setEditingProject] = useState<{ id: string; path: string; display_name: string; entries: ProjectEnvEntry[] } | null>(null);
+  const [editingProject, setEditingProject] = useState<{ id: string; path: string; display_name: string; revision: string; entries: ProjectEnvEntry[] } | null>(null);
   useEffect(() => { if (isTauriRuntime()) void backend.projects().then(setProjects).catch((reason) => setError(String(reason))); }, []);
   async function record() { const path = isTauriRuntime() ? await backend.chooseFolder() : '.'; if (!path) return; const display = path.split(/[\\/]/).filter(Boolean).pop() || 'project'; try { if (isTauriRuntime()) { const project = await backend.recordProject(path, display); setProjects((current) => [project, ...current.filter((item) => item.path !== path)]); } else setProjects((current) => [{ id: `project-${Date.now()}`, path, display_name: display }, ...current]); setMessage(t.project.record); setError(''); } catch (reason) { setError(String(reason)); } }
   async function open(path: string) { try { if (isTauriRuntime()) await backend.openProjectDirectory(path); else window.open(path, '_blank'); setMessage(t.project.opened); } catch (reason) { setError(String(reason)); } }
-  async function editEnv(project: { id: string; path: string; display_name: string }) { try { const entries = isTauriRuntime() ? await backend.projectEnvPreview(project.path) : [{ original_key: 'PORT', key: 'PORT', value: '3000', source: 'manual' as const }, { original_key: 'OPENAI_API_KEY', key: 'OPENAI_API_KEY', value: '••••••••', source: 'managed' as const, secret_id: 'demo' }]; setEditingProject({ ...project, entries }); setError(''); } catch (reason) { setError(String(reason)); } }
+  async function editEnv(project: { id: string; path: string; display_name: string }) { try { const preview = isTauriRuntime() ? await backend.projectEnvPreview(project.path) : { revision: '', entries: [{ original_key: 'PORT', key: 'PORT', value: '3000', source: 'manual' as const }, { original_key: 'OPENAI_API_KEY', key: 'OPENAI_API_KEY', value: '••••••••', source: 'managed' as const, secret_id: 'demo' }] }; setEditingProject({ ...project, ...preview }); setError(''); } catch (reason) { setError(String(reason)); } }
   return <><section className="settings-panel"><div className="settings-heading"><span className="section-kicker">PROJECT CONTEXT / LOCAL ONLY</span><h2>{t.project.title}</h2><p>{t.project.recent}</p></div><button className="primary-button" onClick={() => void record()}>{t.project.record}</button>{message && <div className="form-success project-message">{message}</div>}{error && <div className="form-error" role="alert">{error}</div>}<div className="project-list">{projects.length === 0 ? <div className="empty-state"><strong>{t.project.empty}</strong></div> : projects.map((project) => <div className="project-row" key={project.id}><div><strong>{project.display_name}</strong><span>{project.path}</span></div><div className="project-actions"><button className="secondary-button" onClick={() => void open(project.path)}>{t.project.open}</button><button className="secondary-button" onClick={() => void editEnv(project)}>{t.project.editEnv}</button></div></div>)}</div></section>{editingProject && <ProjectEnvEditor t={t} project={editingProject} entries={editingProject.entries} onClose={() => setEditingProject(null)} onSaved={() => { setEditingProject(null); setMessage(t.project.envSaved); }} />}</>;
 }
 
-export function ProjectEnvEditor({ t, project, entries, onClose, onSaved }: { t: ReturnType<typeof getTranslation>; project: { id: string; path: string; display_name: string }; entries: ProjectEnvEntry[]; onClose: () => void; onSaved: () => void }) {
+export function ProjectEnvEditor({ t, project, entries, onClose, onSaved }: { t: ReturnType<typeof getTranslation>; project: { id: string; path: string; display_name: string; revision?: string }; entries: ProjectEnvEntry[]; onClose: () => void; onSaved: () => void }) {
   const [draft, setDraft] = useState(entries);
   const [error, setError] = useState('');
-  function update(index: number, field: 'key' | 'value', value: string) { setDraft((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, [field]: value } : entry)); }
+  const [saving, setSaving] = useState(false);
+  function update(index: number, changes: Partial<ProjectEnvEntry>) {
+    setError('');
+    setDraft((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, ...changes } : entry));
+  }
   function add() { setDraft((current) => [...current, { original_key: '', key: '', value: '', source: 'manual' }]); }
-  async function save() { const keys = draft.map((entry) => entry.key.trim()); if (keys.some((key) => !key)) { setError(t.form.required); return; } if (new Set(keys).size !== keys.length) { setError(t.form.duplicateEnvKey); return; } try { if (isTauriRuntime()) await backend.projectEnvSave({ directory: project.path, entries: draft.map((entry, index) => ({ ...entry, key: keys[index] })) }); onSaved(); } catch (reason) { setError(String(reason)); } }
-  return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={t.project.envTitle}><div className="secret-form project-env-modal"><div className="form-heading"><div><span className="section-kicker">PROJECT / {project.display_name}</span><h2>{t.project.envTitle}</h2><p className="form-intro">{project.path}</p></div><button type="button" className="close-button" onClick={onClose}>×</button></div><div className="env-warning">◆ {t.project.envWarning}</div><div className="env-grid"><div className="env-grid-head">{t.project.envKey}</div><div className="env-grid-head">{t.project.envValue}</div><div className="env-grid-head">{t.project.envSource}</div><div className="env-grid-head" />{draft.map((entry, index) => <div className="env-grid-row" key={`${entry.original_key}-${index}`}><input value={entry.key} readOnly={entry.source === 'managed'} onChange={(event) => update(index, 'key', event.target.value)} /><input value={entry.value} readOnly={entry.source === 'managed'} onChange={(event) => update(index, 'value', event.target.value)} /><span className={`env-source ${entry.source}`}>{entry.source === 'managed' ? t.project.envManaged : t.project.envManual}</span><button type="button" className="delete-button" onClick={() => setDraft((current) => current.filter((_, entryIndex) => entryIndex !== index))}>{t.project.removeEnv}</button></div>)}</div>{draft.length === 0 && <div className="empty-state env-empty"><strong>{t.project.empty}</strong></div>}{error && <div className="form-error" role="alert">{error}</div>}<div className="form-actions"><button type="button" className="secondary-button" onClick={add}>{t.project.addEnv}</button><button type="button" className="secondary-button" onClick={onClose}>{t.profile.cancel}</button><button type="button" className="primary-button" onClick={() => void save()}>{t.project.saveEnv}</button></div></div></div>;
+  async function save() {
+    if (saving) return;
+    const keys = draft.map((entry) => entry.key.trim());
+    if (keys.some((key) => !key)) { setError(t.form.required); return; }
+    if (new Set(keys).size !== keys.length) { setError(t.form.duplicateEnvKey); return; }
+    if (draft.some((entry) => entry.source === 'ambiguous')) { setError(t.project.envChoose); return; }
+    setSaving(true);
+    try {
+      if (isTauriRuntime()) await backend.projectEnvSave({
+        directory: project.path, revision: project.revision ?? '',
+        entries: draft.map(({ original_key, value, source, secret_id }, index) => ({ original_key, key: keys[index], value, source, secret_id })),
+      });
+      onSaved();
+    } catch (reason) {
+      setError(String(reason).includes('.env changed') ? t.project.envChanged : String(reason));
+    } finally { setSaving(false); }
+  }
+  return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={t.project.envTitle}>
+    <div className="secret-form project-env-modal">
+      <div className="form-heading"><div><span className="section-kicker">PROJECT / {project.display_name}</span><h2>{t.project.envTitle}</h2><p className="form-intro">{project.path}</p></div><button type="button" className="close-button" disabled={saving} onClick={onClose}>×</button></div>
+      <div className="env-warning">◆ {t.project.envWarning}</div>
+      <div className="env-grid">
+        <div className="env-grid-head">{t.project.envKey}</div><div className="env-grid-head">{t.project.envValue}</div><div className="env-grid-head">{t.project.envSource}</div><div className="env-grid-head" />
+        {draft.map((entry, index) => <div className="env-grid-row" key={`${entry.original_key}-${index}`}>
+          <input aria-label={`${t.project.envKey} ${index + 1}`} value={entry.key} disabled={saving} readOnly={entry.source === 'managed' || entry.source === 'ambiguous'} onChange={(event) => update(index, { key: event.target.value })} />
+          <input aria-label={`${t.project.envValue} ${index + 1}`} value={entry.value} disabled={saving} readOnly={entry.source !== 'manual'} onChange={(event) => update(index, { value: event.target.value })} />
+          <div className={`env-source ${entry.source}`}>
+            {entry.source === 'manual' ? t.project.envManual : entry.candidates?.length ? (
+              <select aria-label={`${t.project.envSource} ${entry.original_key}`} disabled={saving} value={entry.source === 'ambiguous' ? '' : entry.secret_id ?? 'existing'} onChange={(event) => {
+                const id = event.target.value;
+                update(index, id === 'existing' ? { source: 'existing', secret_id: null } : { source: 'managed', secret_id: id, key: entry.original_key });
+              }}>
+                <option disabled value="">{t.project.envChoose}</option>
+                <option value="existing">{t.project.envExisting}</option>
+                {entry.candidates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name} · {candidate.id.slice(0, 8)}</option>)}
+              </select>
+            ) : entry.source === 'managed' ? t.project.envManaged : t.project.envExisting}
+            {entry.source === 'existing' && <button type="button" disabled={saving} onClick={() => update(index, { source: 'manual', value: '', secret_id: null })}>{t.project.envReplace}</button>}
+          </div>
+          <button type="button" disabled={saving} className="delete-button" onClick={() => setDraft((current) => current.filter((_, entryIndex) => entryIndex !== index))}>{t.project.removeEnv}</button>
+        </div>)}
+      </div>
+      {draft.length === 0 && <div className="empty-state env-empty"><strong>{t.project.empty}</strong></div>}
+      {error && <div className="form-error" role="alert">{error}</div>}
+      <div className="form-actions"><button type="button" disabled={saving} className="secondary-button" onClick={add}>{t.project.addEnv}</button><button type="button" disabled={saving} className="secondary-button" onClick={onClose}>{t.profile.cancel}</button><button type="button" disabled={saving} className="primary-button" onClick={() => void save()}>{t.project.saveEnv}</button></div>
+    </div>
+  </div>;
 }
 
 function AuditPanel({ t }: { t: ReturnType<typeof getTranslation> }) {

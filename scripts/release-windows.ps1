@@ -11,18 +11,17 @@
   6. uploads installer, install.json, install.ps1, latest.json with scp (skipped with -DryRun: only printed)
 
   The updater private key never lives in the repo: pass -KeyPath or keep it at
-  C:\Users\Administrator\.tauri\secrethub-updater.key (generated without a password).
-  The endpoint the app polls is plugins.updater.endpoints in tauri.conf.json
-  (https://updates.9aizhuan.com/secrethub/latest.json). -BaseUrl must be the directory that serves
-  latest.json and the installer; the defaults publish to that directory on the tx-bt server.
+  %USERPROFILE%\.tauri\secrethub-updater.key.
+  The endpoint the app polls is configured in tauri.conf.json. Supply the release host, remote
+  directory and HTTPS base URL explicitly; this script has no repository-specific destination.
 
 .EXAMPLE
-  powershell -File scripts\release-windows.ps1 -Notes "..." -DryRun
+  powershell -File scripts\release-windows.ps1 -SshHost release-host -RemoteDir /var/www/secrethub -BaseUrl https://downloads.example.org/secrethub -Notes "..." -DryRun
 #>
 param(
-  [string]$SshHost = 'tx-bt',
-  [string]$RemoteDir = '/www/wwwroot/updates.9aizhuan.com/secrethub',
-  [string]$BaseUrl = 'https://updates.9aizhuan.com/secrethub',
+  [string]$SshHost = '',
+  [string]$RemoteDir = '',
+  [string]$BaseUrl = '',
   [string]$Notes = '',
   [string]$KeyPath = (Join-Path $env:USERPROFILE '.tauri\secrethub-updater.key'),
   [switch]$DryRun,
@@ -30,11 +29,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$BaseUrl = $BaseUrl.TrimEnd('/')
+if ([string]::IsNullOrWhiteSpace($SshHost) -or [string]::IsNullOrWhiteSpace($RemoteDir) -or [string]::IsNullOrWhiteSpace($BaseUrl)) {
+  throw 'Pass -SshHost, -RemoteDir and -BaseUrl for the release destination.'
+}
+$parsedBaseUrl = $null
+if (-not [Uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$parsedBaseUrl) -or $parsedBaseUrl.Scheme -ne 'https') {
+  throw '-BaseUrl must be an absolute HTTPS URL.'
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $conf = Get-Content (Join-Path $repo 'apps\desktop\src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $version = $conf.version
 if (-not $version) { throw 'version not found in tauri.conf.json' }
-$BaseUrl = $BaseUrl.TrimEnd('/')
 $RemoteDir = $RemoteDir.TrimEnd('/')
 if (-not (Test-Path $KeyPath)) { throw "updater private key not found: $KeyPath" }
 Write-Host "SecretHub $version  (DryRun=$($DryRun.IsPresent))"

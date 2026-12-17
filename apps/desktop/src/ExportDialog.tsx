@@ -31,14 +31,26 @@ export function ExportDialog({ t, secrets, selectedIds, initialVariables = {}, o
   const [expanded, setExpanded] = useState<string[]>([]);
   const [directory, setDirectory] = useState('');
   const [recent, setRecent] = useState<Recent[]>([]);
-  const [rows, setRows] = useState<ExportRow[]>([]);
+  const [preview, setPreview] = useState<{ rows: ExportRow[]; revision: string }>();
+  const [refresh, setRefresh] = useState(0);
+  const rows = preview?.rows ?? [];
   const [skip, setSkip] = useState<string[]>([]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [profileName, setProfileName] = useState('');
 
-  const items = ids.map((id) => secrets.find((secret) => secret.id === id)).filter((item): item is SecretMetadata => Boolean(item));
+  const secretsById = useMemo(() => new Map(secrets.map((secret) => [secret.id, secret])), [secrets]);
+  const items = useMemo(() => ids.map((id) => secretsById.get(id)).filter((item): item is SecretMetadata => Boolean(item)), [ids, secretsById]);
+  const missingIds = ids.filter((id) => !secretsById.has(id));
+  const missingVariables = items.flatMap((item) => {
+    const wanted = initialVariables[item.id];
+    if (!wanted) return [];
+    if (item.valueType !== 'env_group') return [`${item.name}: ${wanted.join(', ')}`];
+    if (!groups[item.id]) return [];
+    const available = new Set(groups[item.id].variables.map((variable) => variable.name));
+    return wanted.filter((name) => !available.has(name)).map((name) => `${item.name}: ${name}`);
+  });
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -69,19 +81,19 @@ export function ExportDialog({ t, secrets, selectedIds, initialVariables = {}, o
   }), [items, groups, checked]);
 
   // A group still loading, or one with nothing checked, would export the wrong thing.
-  const incomplete = items.some((item) => item.valueType === 'env_group' && (!groups[item.id] || (checked[item.id]?.length ?? 0) === 0));
+  const incomplete = missingVariables.length > 0 || items.some((item) => item.valueType === 'env_group' && (!groups[item.id] || (checked[item.id]?.length ?? 0) === 0));
   const selectionKey = JSON.stringify(selections);
 
   useEffect(() => {
-    setRows([]);
-    if (!isTauriRuntime() || !directory.trim() || ids.length === 0 || incomplete) return;
+    setPreview(undefined);
+    if (!isTauriRuntime() || !directory.trim() || ids.length === 0 || missingIds.length > 0 || incomplete) return;
     let cancelled = false;
     backend.exportPreviewV2({ directory, selections, skipKeys: skip })
-      .then((preview) => { if (!cancelled) { setRows(preview.rows); setError(''); } })
+      .then((result) => { if (!cancelled) { setPreview(result); setError(''); } })
       .catch((reason) => { if (!cancelled) setError(`${t.actions.operationFailed}: ${String(reason)}`); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [directory, selectionKey, skip.join('\n'), incomplete]);
+  }, [directory, selectionKey, skip.join('\n'), incomplete, missingIds.join('\n'), refresh]);
 
   const conflicts = rows.some((row) => row.status === 'conflict');
   const clashing = new Set(rows.filter((row) => row.status === 'conflict').map((row) => row.key));
@@ -104,18 +116,25 @@ export function ExportDialog({ t, secrets, selectedIds, initialVariables = {}, o
   }
 
   async function write() {
+    if (!preview || !canWrite) return;
+    if (missingIds.length > 0) { setError(t.exportDialog.missingItems.replace('{ids}', missingIds.join(', '))); return; }
     if (!directory.trim()) { setError(t.exportDialog.needFolder); return; }
     setBusy(true);
     try {
-      const outcome = await backend.exportApplyV2({ directory, selections, skipKeys: skip });
+      const outcome = await backend.exportApplyV2({ directory, selections, skipKeys: skip }, preview.revision);
+      setRefresh((current) => current + 1);
       setMessage(t.exportDialog.done.replace('{n}', String(outcome.written.length)).replace('{m}', String(outcome.skipped.length)));
       setError('');
       onExported();
-    } catch (reason) { setError(`${t.actions.operationFailed}: ${String(reason)}`); }
+    } catch (reason) {
+      setPreview(undefined);
+      setError(`${t.actions.operationFailed}: ${String(reason)}`);
+    }
     finally { setBusy(false); }
   }
 
   async function saveAsProfile() {
+    if (missingIds.length > 0) { setError(t.exportDialog.missingItems.replace('{ids}', missingIds.join(', '))); return; }
     if (!profileName.trim()) { setError(t.form.required); return; }
     const variables: ProfileVariables = {};
     for (const selection of selections) if (selection.variables) variables[selection.secretId] = selection.variables;
@@ -127,7 +146,7 @@ export function ExportDialog({ t, secrets, selectedIds, initialVariables = {}, o
     } catch (reason) { setError(`${t.actions.operationFailed}: ${String(reason)}`); }
   }
 
-  const canWrite = !busy && ids.length > 0 && directory.trim() !== '' && rows.length > 0 && !conflicts && !incomplete;
+  const canWrite = !busy && ids.length > 0 && missingIds.length === 0 && directory.trim() !== '' && rows.length > 0 && !conflicts && !incomplete;
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={t.exportDialog.title}>
@@ -163,6 +182,10 @@ export function ExportDialog({ t, secrets, selectedIds, initialVariables = {}, o
             );
           })}
         </div>
+        {(missingIds.length > 0 || missingVariables.length > 0) && <div className="form-error" role="alert">
+          {t.exportDialog.missingItems.replace('{ids}', [...missingIds, ...missingVariables].join(', '))}
+          {missingIds.map((id) => <button type="button" key={id} className="secondary-button" onClick={() => setIds((current) => current.filter((other) => other !== id))}>{t.exportDialog.removeItem} {id}</button>)}
+        </div>}
         <label>
           {t.exportDialog.folder}
           <div className="folder-row">
@@ -201,11 +224,14 @@ export function ExportDialog({ t, secrets, selectedIds, initialVariables = {}, o
         </table>
         {conflicts && <div className="conflict-box" role="alert">{t.exportDialog.conflictHint} ({Array.from(clashing).join(', ')})</div>}
         {error && <div className="form-error" role="alert">{error}</div>}
+        {error && !preview && directory.trim() && !incomplete && missingIds.length === 0 && (
+          <button type="button" onClick={() => setRefresh((current) => current + 1)}>{t.actions.preview}</button>
+        )}
         {message && <div className="form-success" role="status">{message}</div>}
         <div className="form-security"><span>◆</span>{t.security.warning}</div>
         <div className="export-profile-row">
           <input aria-label={t.exportDialog.profileName} placeholder={t.exportDialog.profileName} value={profileName} onChange={(event) => setProfileName(event.target.value)} />
-          <button type="button" className="secondary-button" onClick={() => void saveAsProfile()}>{t.exportDialog.saveProfile}</button>
+          <button type="button" className="secondary-button" disabled={missingIds.length > 0 || incomplete || !ids.length || busy} onClick={() => void saveAsProfile()}>{t.exportDialog.saveProfile}</button>
         </div>
         <div className="form-actions">
           <button type="button" className="secondary-button" onClick={onClose}>{t.form.cancel}</button>

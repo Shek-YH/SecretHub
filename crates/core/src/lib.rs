@@ -138,6 +138,11 @@ impl VaultService {
         self.key.take();
     }
 
+    pub fn get_metadata(&self, id: &str) -> Result<Option<SecretMetadata>, VaultError> {
+        self.require_key()?;
+        self.database.get_metadata(id).map_err(Into::into)
+    }
+
     pub fn list_metadata(&self) -> Result<Vec<SecretMetadata>, VaultError> {
         self.require_key()?;
         self.database.list_metadata().map_err(Into::into)
@@ -164,7 +169,7 @@ impl VaultService {
         let attributes = raw_string_attributes(attributes, &input.env_key)?;
         let encrypted = encrypt(key, input.value.as_bytes(), PAYLOAD_AAD)?;
         let value_hash = format!("sha256:{:x}", Sha256::digest(input.value.as_bytes()));
-        let id = self.database.create_secret_with_attributes(
+        let id = self.database.create_secret_with_audit(
             NewSecret {
                 name: input.name,
                 provider_id: input.provider_id,
@@ -175,12 +180,7 @@ impl VaultService {
                 nonce: encrypted.nonce.to_vec(),
             },
             attributes,
-        )?;
-        self.database.record_audit(
-            "create_secret",
-            Some(&id),
-            Some(&value_hash),
-            "success",
+            &value_hash,
             "{\"source\":\"desktop\"}",
         )?;
         Ok(id)
@@ -189,7 +189,7 @@ impl VaultService {
     /// Whether an encrypted payload exists for `id`; never decrypts.
     pub fn has_secret_value(&self, id: &str) -> Result<bool, VaultError> {
         self.require_key()?;
-        Ok(self.database.get_payload(id)?.is_some())
+        self.database.has_payload(id).map_err(Into::into)
     }
 
     pub fn read_secret(&self, id: &str) -> Result<String, VaultError> {
@@ -197,6 +197,34 @@ impl VaultService {
         let Some((ciphertext, nonce)) = self.database.get_payload(id)? else {
             return Err(VaultError::InvalidSecret);
         };
+        Self::decrypt_secret(key, ciphertext, nonce)
+    }
+
+    pub fn visit_import_metadata(
+        &self,
+        value_types: &[&str],
+        mut visit: impl FnMut(SecretMetadata, Option<String>) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        let key = self.require_key()?;
+        self.database
+            .visit_import_metadata(value_types, |metadata, payload| {
+                let value = payload.and_then(|(ciphertext, nonce)| {
+                    Self::decrypt_secret(key, ciphertext, nonce).ok()
+                });
+                visit(metadata, value)
+            })
+    }
+
+    pub fn list_secret_names(&self) -> Result<Vec<String>, VaultError> {
+        self.require_key()?;
+        self.database.list_secret_names().map_err(Into::into)
+    }
+
+    fn decrypt_secret(
+        key: &VaultKey,
+        ciphertext: Vec<u8>,
+        nonce: Vec<u8>,
+    ) -> Result<String, VaultError> {
         if nonce.len() != 12 {
             return Err(VaultError::InvalidSecret);
         }

@@ -142,8 +142,13 @@ AI 发起的写入计划、模型能力建议、加入素材库、捕获 Key 等
 
 ### 3.1 注册到 Claude Code（所有项目可用）
 
-```bash
-claude mcp add --scope user secrethub -- node "F:\CCPJ\SecretHub\apps\mcp\dist\index.js"
+以下是从源码手动注册的备用方法。如果已通过桌面端连接，只需检查状态，不要重复注册。确认允许修改当前用户的 Claude Code 配置后，在仓库根目录运行：
+
+```powershell
+npm run mcp:build
+if ($LASTEXITCODE -ne 0) { throw 'MCP 构建失败，未注册' }
+$entry = (Resolve-Path -LiteralPath '.\apps\mcp\dist\index.js').Path
+claude mcp add --scope user secrethub -- node "$entry"
 ```
 
 检查连接状态：
@@ -167,6 +172,7 @@ claude mcp get secrethub
 | 类别 | 工具 | 作用 |
 |---|---|---|
 | 查询 | `secrethub_list_secret_catalog` / `secrethub_search_secrets` / `secrethub_get_secret_metadata` | 列出、搜索、查看条目元数据（配置组含变量名和允许的普通值） |
+| 配置组 | `secrethub_get_group_variables` | 按页查询大配置组变量；根据 `nextOffset` 继续；机密值始终不返回 |
 | 查询 | `secrethub_list_profiles` / `secrethub_list_projects` | 列出方案和最近项目 |
 | 查询 | `secrethub_recommend_secrets_for_project` | 按技术栈推荐需要的 Key |
 | 查询 | `secrethub_validate_secret` | 查看已保存的检测状态（不联网） |
@@ -187,7 +193,9 @@ claude mcp get secrethub
 ### 3.3 MCP 的安全边界
 
 - MCP 对数据库**只读**，没有解密密钥，任何工具都不会返回机密值。
-- 个人类型（账号密码、银行卡、笔记）对 AI 完全不可见，连名称也看不到。
+- 普通个人账号、银行卡和笔记不会出现在 MCP 凭据目录。只有标为“用于开发”的登录账号才会出现在目录中；账号和密码值不会随目录返回。
+- 配置组的变量名和说明可见。只有组允许 AI 读取普通值、且变量明确标为非机密时，目录才返回该值。不要将敏感内容写进名称、标签、说明或普通变量。
+- 上述限制适用于 SecretHub 的 MCP 接口。导出的 `.env` 是明文文件，拥有项目文件读取权限的工具仍可能读到它。
 - 需要写入或联网的操作，MCP 只把请求放进队列，由桌面端执行。
 
 ---
@@ -196,10 +204,16 @@ claude mcp get secrethub
 
 ### 4.1 安装
 
-把仓库 `skills\` 下的各个目录链接到全局 skill 目录（Windows，PowerShell）：
+可选：只有你明确同意在所有项目中启用这些 Skills 时，才在仓库根目录运行以下 PowerShell 命令。已有同名目录不会被覆盖，不需要修改全局提示词文档。
 
 ```powershell
-foreach ($n in 'secrethub-project-env','secrethub-import','secrethub-model-refresh','secrethub-key-onboarding','secrethub-catalog-maintainer','secrethub-secure-input') { New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude\skills\$n" -Target "F:\CCPJ\SecretHub\skills\$n" }
+$skillsDir = Join-Path $env:USERPROFILE '.claude\skills'
+New-Item -ItemType Directory -Path $skillsDir -Force | Out-Null
+foreach ($name in 'secrethub-project-env','secrethub-import','secrethub-model-refresh','secrethub-key-onboarding','secrethub-catalog-maintainer','secrethub-secure-input') {
+    $target = (Resolve-Path -LiteralPath ".\skills\$name" -ErrorAction Stop).Path
+    $link = Join-Path $skillsDir $name
+    if (-not (Test-Path -LiteralPath $link)) { New-Item -ItemType Junction -Path $link -Target $target }
+}
 ```
 
 用的是目录链接，仓库里的 skill 更新后自动生效。skill 依赖 §3 的 MCP 服务。
@@ -297,15 +311,14 @@ foreach ($n in 'secrethub-project-env','secrethub-import','secrethub-model-refre
 
 **一次性准备**
 
-- 更新签名密钥：`C:\Users\Administrator\.tauri\secrethub-updater.key`（无密码，只在本机，不进仓库；公钥已写进 `tauri.conf.json` 的 `plugins.updater.pubkey`）。**丢了这把私钥，已安装的老版本将永远收不到更新**，请离线备份。
-- 更新地址只有一处：`apps/desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.endpoints`，值为 `https://updates.9aizhuan.com/secrethub/latest.json`（腾讯宝塔服务器上的静态站点 `/www/wwwroot/updates.9aizhuan.com`，每个产品一个子目录）。**第一个对外分发的安装包必须已经是真实地址**，否则老版本收不到更新。
-- 服务器上准备一个静态目录（HTTPS 可访问），例如 `/var/www/secrethub`，对应 `-BaseUrl https://你的域名/secrethub`。
+- 维护者需保护更新签名私钥，离线备份且不得提交到仓库。已安装版本用 `tauri.conf.json` 的 `plugins.updater.pubkey` 验签；遗失私钥会影响向这些版本推送更新。
+- 在 `apps/desktop/src-tauri/tauri.conf.json` 配置该发行版使用的更新端点，并准备 HTTPS 静态托管。
 
 **每次发布**
 
 1. 改版本号：`tauri.conf.json`、根 `package.json`、`Cargo.toml`（workspace）、`apps/desktop/package.json`、`apps/mcp/package.json` 保持一致。
 2. 先演练（构建并签名，生成 `latest.json`，只打印 scp 命令，不上传）：
-   `powershell -File scripts\release-windows.ps1 -Notes "本次更新说明" -DryRun`（默认上传到 tx-bt 的 `/www/wwwroot/updates.9aizhuan.com/secrethub`）
+   `powershell -File scripts\release-windows.ps1 -SshHost release-host -RemoteDir /var/www/secrethub -BaseUrl https://downloads.example.org/secrethub -Notes "本次更新说明" -DryRun`
 3. 确认无误后去掉 `-DryRun` 正式上传（先传安装包，最后传 `latest.json`）。`-SkipBuild` 可复用已有产物，`-Notes` 写更新说明。
 4. 产物在 `target/release/bundle/nsis/`：`SecretHub_<版本>_x64-setup.exe`、`.sig`、`latest.json`、`install.json`（一条命令安装用：版本、文件名、SHA-256）。脚本同时上传 `scripts/install.ps1`，对应 §1.0 的安装命令。
 

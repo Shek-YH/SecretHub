@@ -79,6 +79,141 @@ fn audit_records_keep_only_hashes_and_allowlisted_metadata() {
 }
 
 #[test]
+fn import_metadata_reads_only_key_payloads_in_metadata_order() {
+    let (path, database) = temp_database();
+    let create = |name: &str, value_type: &str, ciphertext: Vec<u8>| {
+        database
+            .create_secret_with_attributes(
+                NewSecret {
+                    name: name.into(),
+                    provider_id: "generic".into(),
+                    env_key: "FIXTURE_KEY".into(),
+                    description: String::new(),
+                    tags: vec![],
+                    ciphertext,
+                    nonce: vec![1; 12],
+                },
+                secrethub_storage::SecretAttributes {
+                    value_type: value_type.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let api_key = create("API fixture", "api_key", vec![1]);
+    let dev_secret = create("Dev fixture", "dev_secret", vec![2]);
+    let note = create("Note fixture", "note", vec![3]);
+    let missing = create("Missing payload fixture", "api_key", vec![4]);
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute(
+            "DELETE FROM secret_payloads WHERE secret_id = ?1",
+            [&missing],
+        )
+        .unwrap();
+    connection
+        .execute("UPDATE secrets SET updated_at = 1", [])
+        .unwrap();
+    connection
+        .execute("UPDATE secrets SET updated_at = 2 WHERE id = ?1", [&note])
+        .unwrap();
+    let metadata = database.list_metadata().unwrap();
+    assert_eq!(
+        database.list_secret_names().unwrap(),
+        metadata
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    for value_types in [
+        &[][..],
+        &["note"][..],
+        &["api_key", "dev_secret", "note"][..],
+    ] {
+        let expected_order: Vec<_> = metadata
+            .iter()
+            .filter(|item| value_types.contains(&item.value_type.as_str()))
+            .map(|item| item.id.as_str())
+            .collect();
+        let mut ids = Vec::new();
+        database
+            .visit_import_metadata::<secrethub_storage::StorageError>(
+                value_types,
+                |item, payload| {
+                    let expected = if item.id == api_key {
+                        Some((vec![1], vec![1; 12]))
+                    } else if item.id == dev_secret {
+                        Some((vec![2], vec![1; 12]))
+                    } else {
+                        None
+                    };
+                    assert_eq!(payload, expected);
+                    ids.push(item.id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(ids, expected_order);
+    }
+    drop(connection);
+    drop(database);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn audited_secret_creation_rolls_back_only_the_item_whose_audit_fails() {
+    let (path, database) = temp_database();
+    let create = |name: &str| {
+        database.create_secret_with_audit(
+            NewSecret {
+                name: name.into(),
+                provider_id: "generic".into(),
+                env_key: "FIXTURE_KEY".into(),
+                description: String::new(),
+                tags: vec![],
+                ciphertext: vec![90, 91, 92],
+                nonce: vec![1; 12],
+            },
+            Default::default(),
+            "sha256:fixture",
+            r#"{"source":"desktop"}"#,
+        )
+    };
+    let id = create("Retained fixture").unwrap();
+    let event = database.list_audit().unwrap().pop().unwrap();
+    assert_eq!(event.secret_id.as_deref(), Some(id.as_str()));
+    assert_eq!(event.operation, "create_secret");
+    assert_eq!(event.result, "success");
+    assert_eq!(event.value_hash.as_deref(), Some("sha256:fixture"));
+    assert_eq!(event.metadata_json, r#"{"source":"desktop"}"#);
+
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER block_secret_audit BEFORE INSERT ON audit_events
+             BEGIN SELECT RAISE(ABORT, 'blocked audit'); END;",
+        )
+        .unwrap();
+    let error = create("Rolled back fixture").unwrap_err();
+    assert!(error.to_string().contains("blocked audit"));
+    let items = database.list_metadata().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, id);
+    assert_eq!(database.get_payload(&id).unwrap().unwrap().0, [90, 91, 92]);
+    let payload_count: usize = connection
+        .query_row("SELECT count(*) FROM secret_payloads", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(payload_count, 1);
+    let events = database.list_audit().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, event.id);
+
+    drop(connection);
+    drop(database);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn persists_profiles_projects_and_safe_default_settings() {
     let (_path, database) = temp_database();
     let now = 10;
@@ -146,6 +281,86 @@ fn updates_and_deletes_secret_payload_by_id() {
 }
 
 #[test]
+fn create_secret_rolls_back_metadata_when_payload_insert_fails() {
+    let (_path, database) = temp_database();
+    let connection = Connection::open(database.path()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_payload_insert BEFORE INSERT ON secret_payloads
+             BEGIN SELECT RAISE(ABORT, 'payload insert failed'); END;",
+        )
+        .unwrap();
+
+    let result = database.create_secret_with_attributes(
+        NewSecret {
+            name: "Failed create".into(),
+            provider_id: "generic".into(),
+            env_key: "FAILED_KEY".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            ciphertext: vec![1],
+            nonce: vec![0; 12],
+        },
+        secrethub_storage::SecretAttributes::default(),
+    );
+
+    assert!(result.is_err());
+    let metadata_count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM secrets", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(metadata_count, 0);
+}
+
+#[test]
+fn update_secret_rolls_back_metadata_when_payload_update_fails() {
+    let (_path, database) = temp_database();
+    let id = database
+        .create_secret(NewSecret {
+            name: "Before".into(),
+            provider_id: "generic".into(),
+            env_key: "BEFORE".into(),
+            description: "original".into(),
+            tags: vec!["original".into()],
+            ciphertext: vec![1],
+            nonce: vec![0; 12],
+        })
+        .unwrap();
+    let connection = Connection::open(database.path()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_payload_update BEFORE UPDATE ON secret_payloads
+             BEGIN SELECT RAISE(ABORT, 'payload update failed'); END;",
+        )
+        .unwrap();
+
+    let result = database.update_secret_with_attributes(
+        &id,
+        secrethub_storage::UpdatedSecret {
+            name: "After".into(),
+            provider_id: "other".into(),
+            env_key: "AFTER".into(),
+            description: "changed".into(),
+            tags: vec!["changed".into()],
+            ciphertext: vec![2],
+            nonce: vec![1; 12],
+        },
+        secrethub_storage::SecretAttributes::default(),
+    );
+
+    assert!(result.is_err());
+    let metadata = database.get_metadata(&id).unwrap().unwrap();
+    assert_eq!(metadata.name, "Before");
+    assert_eq!(metadata.provider_id, "generic");
+    assert_eq!(metadata.env_key, "BEFORE");
+    assert_eq!(metadata.description, "original");
+    assert_eq!(metadata.tags, vec!["original"]);
+    assert_eq!(
+        database.get_payload(&id).unwrap().unwrap(),
+        (vec![1], vec![0; 12])
+    );
+}
+
+#[test]
 fn persists_secret_classification_scope_and_flags() {
     let (_path, database) = temp_database();
     let id = database
@@ -176,6 +391,36 @@ fn persists_secret_classification_scope_and_flags() {
     );
     assert!(metadata.favorite);
     assert!(!metadata.archived);
+}
+
+#[test]
+fn missing_payload_prevents_metadata_only_success() {
+    let (path, database) = temp_database();
+    let id = new_key(&database, "fixture");
+    assert!(database.has_payload(&id).unwrap());
+    Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM secret_payloads WHERE secret_id = ?1", [&id])
+        .unwrap();
+    assert!(!database.has_payload(&id).unwrap());
+    assert!(database
+        .update_secret(
+            &id,
+            secrethub_storage::UpdatedSecret {
+                name: "new".into(),
+                provider_id: "fixture".into(),
+                env_key: "OTHER".into(),
+                description: String::new(),
+                tags: vec![],
+                ciphertext: vec![3],
+                nonce: vec![0; 12],
+            }
+        )
+        .is_err());
+    assert_eq!(
+        database.get_metadata(&id).unwrap().unwrap().env_key,
+        "FIXTURE_KEY"
+    );
 }
 
 fn new_key(database: &Database, provider: &str) -> String {

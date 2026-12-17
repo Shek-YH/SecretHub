@@ -1,6 +1,6 @@
 # Command Orbit design QA
 
-- source visual truth path: `C:/Users/Administrator/.codex/generated_images/01a09adc-60be-7c62-978b-8cdb60ac93c4/exec-e9ba4a20-b263-47c7-8cd0-a81c940e420f.png`
+- source visual reference is held outside this repository.
 - implementation URL: `http://127.0.0.1:4311/secrethub-command-orbit/index.html`
 - implementation screenshot evidence: browser-rendered capture from Codex in-app browser tab 3, shown during QA; screenshot persistence is not exposed by the current browser bridge
 - source dimensions: 1440 x 1024 pixels

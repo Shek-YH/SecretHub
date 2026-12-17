@@ -618,16 +618,48 @@ impl Database {
         secret: NewSecret,
         attributes: SecretAttributes,
     ) -> Result<String, StorageError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let id = Self::create_secret_with_attributes_in(&transaction, secret, attributes)?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    pub fn create_secret_with_audit(
+        &self,
+        secret: NewSecret,
+        attributes: SecretAttributes,
+        value_hash: &str,
+        metadata_json: &str,
+    ) -> Result<String, StorageError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let id = Self::create_secret_with_attributes_in(&transaction, secret, attributes)?;
+        Self::record_audit_in(
+            &transaction,
+            "create_secret",
+            Some(&id),
+            Some(value_hash),
+            "success",
+            metadata_json,
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    fn create_secret_with_attributes_in(
+        connection: &Connection,
+        secret: NewSecret,
+        attributes: SecretAttributes,
+    ) -> Result<String, StorageError> {
         let id = format!("secret-{}", uuid::Uuid::new_v4());
         let now = unix_time();
         let tags_json = serde_json::to_string(&secret.tags)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        self.connection.execute(
+        connection.execute(
             "INSERT INTO secrets(id, name, provider_id, env_key, description, tags_json, status, value_type, category, scope, favorite, archived, model_id, model_env_key, endpoint_url, endpoint_env_key, subtitle, dev_use, ai_values, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'unknown', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
             params![id, secret.name, secret.provider_id, secret.env_key, secret.description, tags_json, attributes.value_type, attributes.category, attributes.scope, attributes.favorite as i64, attributes.archived as i64, attributes.model_id, attributes.model_env_key, attributes.endpoint_url, attributes.endpoint_env_key, attributes.subtitle, attributes.dev_use as i64, attributes.ai_values as i64, now],
         )?;
-        self.connection.execute(
+        connection.execute(
             "INSERT INTO secret_payloads(secret_id, ciphertext, nonce) VALUES (?1, ?2, ?3)",
             params![id, secret.ciphertext, secret.nonce],
         )?;
@@ -655,6 +687,57 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn list_secret_names(&self) -> Result<Vec<String>, StorageError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name FROM secrets ORDER BY updated_at DESC")?;
+        let names = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names)
+    }
+
+    pub fn visit_import_metadata<Error: From<StorageError>>(
+        &self,
+        value_types: &[&str],
+        mut visit: impl FnMut(SecretMetadata, Option<EncryptedParts>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if value_types.is_empty() {
+            return Ok(());
+        }
+        let placeholders = vec!["?"; value_types.len()].join(", ");
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT {METADATA_COLUMNS}, ciphertext, nonce
+                 FROM (SELECT {METADATA_COLUMNS} FROM secrets WHERE value_type IN ({placeholders})
+                       ORDER BY updated_at DESC LIMIT -1)
+                 LEFT JOIN secret_payloads ON secret_id = id
+                   AND value_type IN ('api_key', 'dev_secret')"
+            ))
+            .map_err(StorageError::from)?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(value_types), |row| {
+                let metadata = metadata_from_row(row)?;
+                let payload = row
+                    .get::<_, Option<Vec<u8>>>("ciphertext")
+                    .ok()
+                    .flatten()
+                    .and_then(|ciphertext| {
+                        row.get::<_, Vec<u8>>("nonce")
+                            .ok()
+                            .map(|nonce| (ciphertext, nonce))
+                    });
+                Ok((metadata, payload))
+            })
+            .map_err(StorageError::from)?;
+        for row in rows {
+            let (metadata, payload) = row.map_err(StorageError::from)?;
+            visit(metadata, payload)?;
+        }
+        Ok(())
+    }
+
     pub fn search_metadata(&self, query: &str) -> Result<Vec<SecretMetadata>, StorageError> {
         let pattern = format!("%{}%", query);
         let mut statement = self.connection.prepare(&format!("SELECT {METADATA_COLUMNS} FROM secrets WHERE name LIKE ?1 COLLATE NOCASE OR provider_id LIKE ?1 COLLATE NOCASE OR env_key LIKE ?1 COLLATE NOCASE OR description LIKE ?1 COLLATE NOCASE OR tags_json LIKE ?1 COLLATE NOCASE OR category LIKE ?1 COLLATE NOCASE OR value_type LIKE ?1 COLLATE NOCASE OR model_id LIKE ?1 COLLATE NOCASE OR endpoint_url LIKE ?1 COLLATE NOCASE OR subtitle LIKE ?1 COLLATE NOCASE ORDER BY updated_at DESC"))?;
@@ -662,6 +745,16 @@ impl Database {
             .query_map(params![pattern], metadata_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn has_payload(&self, id: &str) -> Result<bool, StorageError> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM secret_payloads WHERE secret_id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     pub fn get_payload(&self, id: &str) -> Result<Option<EncryptedParts>, StorageError> {
@@ -690,7 +783,7 @@ impl Database {
         variables: &[GroupVariableRow],
     ) -> Result<String, StorageError> {
         let transaction = self.connection.unchecked_transaction()?;
-        let id = self.create_secret_with_attributes(secret, attributes)?;
+        let id = Self::create_secret_with_attributes_in(&transaction, secret, attributes)?;
         self.write_group_variables(&id, variables)?;
         transaction.commit()?;
         Ok(id)
@@ -705,7 +798,7 @@ impl Database {
         variables: &[GroupVariableRow],
     ) -> Result<bool, StorageError> {
         let transaction = self.connection.unchecked_transaction()?;
-        if !self.update_secret_with_attributes(id, secret, attributes)? {
+        if !Self::update_secret_with_attributes_in(&transaction, id, secret, attributes)? {
             return Ok(false);
         }
         self.write_group_variables(id, variables)?;
@@ -874,17 +967,32 @@ impl Database {
         secret: UpdatedSecret,
         attributes: SecretAttributes,
     ) -> Result<bool, StorageError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let updated = Self::update_secret_with_attributes_in(&transaction, id, secret, attributes)?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    fn update_secret_with_attributes_in(
+        connection: &Connection,
+        id: &str,
+        secret: UpdatedSecret,
+        attributes: SecretAttributes,
+    ) -> Result<bool, StorageError> {
         let now = unix_time();
         let tags_json = serde_json::to_string(&secret.tags)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        let updated = self.connection.execute("UPDATE secrets SET name = ?1, provider_id = ?2, env_key = ?3, description = ?4, tags_json = ?5, value_type = ?6, category = ?7, scope = ?8, favorite = ?9, archived = ?10, model_id = ?11, model_env_key = ?12, endpoint_url = ?13, endpoint_env_key = ?14, subtitle = ?15, dev_use = ?16, ai_values = ?17, updated_at = ?18 WHERE id = ?19", params![secret.name, secret.provider_id, secret.env_key, secret.description, tags_json, attributes.value_type, attributes.category, attributes.scope, attributes.favorite as i64, attributes.archived as i64, attributes.model_id, attributes.model_env_key, attributes.endpoint_url, attributes.endpoint_env_key, attributes.subtitle, attributes.dev_use as i64, attributes.ai_values as i64, now, id])?;
+        let updated = connection.execute("UPDATE secrets SET name = ?1, provider_id = ?2, env_key = ?3, description = ?4, tags_json = ?5, value_type = ?6, category = ?7, scope = ?8, favorite = ?9, archived = ?10, model_id = ?11, model_env_key = ?12, endpoint_url = ?13, endpoint_env_key = ?14, subtitle = ?15, dev_use = ?16, ai_values = ?17, updated_at = ?18 WHERE id = ?19", params![secret.name, secret.provider_id, secret.env_key, secret.description, tags_json, attributes.value_type, attributes.category, attributes.scope, attributes.favorite as i64, attributes.archived as i64, attributes.model_id, attributes.model_env_key, attributes.endpoint_url, attributes.endpoint_env_key, attributes.subtitle, attributes.dev_use as i64, attributes.ai_values as i64, now, id])?;
         if updated == 0 {
             return Ok(false);
         }
-        self.connection.execute(
+        let changed = connection.execute(
             "UPDATE secret_payloads SET ciphertext = ?1, nonce = ?2 WHERE secret_id = ?3",
             params![secret.ciphertext, secret.nonce, id],
         )?;
+        if changed != 1 {
+            return Err(StorageError::InvalidData("missing secret payload".into()));
+        }
         Ok(true)
     }
 
@@ -1279,8 +1387,26 @@ impl Database {
         result: &str,
         metadata_json: &str,
     ) -> Result<(), StorageError> {
+        Self::record_audit_in(
+            &self.connection,
+            operation,
+            secret_id,
+            value_hash,
+            result,
+            metadata_json,
+        )
+    }
+
+    fn record_audit_in(
+        connection: &Connection,
+        operation: &str,
+        secret_id: Option<&str>,
+        value_hash: Option<&str>,
+        result: &str,
+        metadata_json: &str,
+    ) -> Result<(), StorageError> {
         let id = format!("audit-{}", uuid::Uuid::new_v4());
-        self.connection.execute("INSERT INTO audit_events(id, operation, secret_id, value_hash, result, created_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![id, operation, secret_id, value_hash, result, unix_time(), metadata_json])?;
+        connection.execute("INSERT INTO audit_events(id, operation, secret_id, value_hash, result, created_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![id, operation, secret_id, value_hash, result, unix_time(), metadata_json])?;
         Ok(())
     }
 

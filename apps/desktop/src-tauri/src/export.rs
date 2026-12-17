@@ -3,12 +3,16 @@
 //! shows name, source, state and (for plain values only) the value. Secret values are decrypted
 //! only inside `export_apply_v2`, right before writing.
 
-use super::commands::{entries_for, group_entries, touch_activity, vault_from_state};
+use super::commands::{
+    entries_from_metadata, group_export_fields, login_env_names, selected_entries_from_metadata,
+    touch_activity, vault_from_state,
+};
 use super::plan::{self, WriteOptions, MASK};
 use super::AppState;
 use secrethub_core::VaultService;
 use secrethub_exporter::{detect_conflicts, validate_export_directory};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tauri::State;
@@ -51,6 +55,7 @@ pub struct ExportRow {
 #[serde(rename_all = "camelCase")]
 pub struct ExportPreviewV2 {
     pub rows: Vec<ExportRow>,
+    pub revision: String,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -70,23 +75,29 @@ struct Resolved {
     starts_item: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Preview,
+    Apply,
+}
+
 fn resolve_rows(
     vault: &VaultService,
     selections: &[ExportSelection],
+    phase: Phase,
 ) -> Result<Vec<Resolved>, String> {
     if selections.is_empty() {
         return Err("select at least one secret".to_owned());
     }
-    let metadata = vault.list_metadata().map_err(|error| error.to_string())?;
     let mut seen_ids = HashSet::new();
     let mut resolved = Vec::new();
     for selection in selections {
         if !seen_ids.insert(selection.secret_id.as_str()) {
             return Err("the same item is selected twice".to_owned());
         }
-        let item = metadata
-            .iter()
-            .find(|item| item.id == selection.secret_id)
+        let item = vault
+            .get_metadata(&selection.secret_id)
+            .map_err(|error| error.to_string())?
             .ok_or_else(|| "secret not found".to_owned())?;
         if !item.ai_visible() {
             return Err(super::commands::UNAVAILABLE.to_owned());
@@ -94,36 +105,92 @@ fn resolve_rows(
         if selection.variables.is_some() && item.value_type != "env_group" {
             return Err("variables are only allowed for config groups".to_owned());
         }
+        if phase == Phase::Preview
+            && !vault
+                .has_secret_value(&item.id)
+                .map_err(|error| error.to_string())?
+        {
+            return Err("missing secret payload".into());
+        }
         let secrets: Vec<(String, String, bool, Option<String>)> = if item.value_type == "env_group"
         {
-            let comments: HashMap<String, String> =
-                group_entries(vault, &item.id, selection.variables.as_deref())?
+            let requested = selection
+                .variables
+                .as_ref()
+                .map(|names| names.iter().map(String::as_str).collect::<HashSet<_>>());
+            if let (Some(names), Some(unique)) = (&selection.variables, &requested) {
+                if unique.len() != names.len() {
+                    return Err("a config group variable is selected more than once".into());
+                }
+            }
+            if phase == Phase::Preview {
+                let variables: Vec<_> = vault
+                    .group_variables(&item.id)
+                    .map_err(|error| error.to_string())?
                     .into_iter()
-                    .filter_map(|entry| entry.comment.map(|comment| (entry.key, comment)))
+                    .filter(|row| {
+                        requested
+                            .as_ref()
+                            .is_none_or(|names| names.contains(row.name.as_str()))
+                    })
+                    .map(|row| {
+                        (
+                            row.name,
+                            if row.secret {
+                                String::new()
+                            } else {
+                                row.plain_value
+                            },
+                            row.secret,
+                            None,
+                        )
+                    })
                     .collect();
-            vault
-                .group_values(&item.id, selection.variables.as_deref())
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .map(|(key, value, secret)| {
-                    let comment = comments.get(&key).cloned();
-                    (key, value, secret, comment)
-                })
-                .collect()
+                if requested.is_some_and(|names| names.len() != variables.len()) {
+                    return Err("config group variable not found".into());
+                }
+                variables
+            } else {
+                group_export_fields(vault, &item, selection.variables.as_deref())?
+                    .into_iter()
+                    .map(|(entry, secret)| (entry.key, entry.value, secret, entry.comment))
+                    .collect()
+            }
         } else {
-            entries_for(vault, std::slice::from_ref(&item.id), true)?
+            let entries = match phase {
+                Phase::Apply => entries_from_metadata(
+                    vault,
+                    std::slice::from_ref(&item),
+                    std::slice::from_ref(&selection.secret_id),
+                    true,
+                )?,
+                Phase::Preview if item.value_type == "login" => {
+                    if !plan::valid_env_name(&item.env_key) {
+                        return Err(super::commands::UNAVAILABLE.to_owned());
+                    }
+                    login_env_names(&item.env_key)
+                        .into_iter()
+                        .map(|name| secrethub_exporter::EnvEntry::new(name, ""))
+                        .collect()
+                }
+                Phase::Preview => {
+                    let models = vault
+                        .list_capability_models(&item.id)
+                        .map_err(|error| error.to_string())?;
+                    selected_entries_from_metadata(&item, String::new(), &models)
+                }
+            };
+            entries
                 .into_iter()
-                // Only the primary key of an item and logins hold secret material; model ids and
-                // endpoint URLs are plain.
                 .map(|entry| {
-                    let secret = match item.value_type.as_str() {
-                        "login" => true,
-                        _ => entry.key == item.env_key,
-                    };
+                    let secret = item.value_type == "login" || entry.key == item.env_key;
                     (entry.key, entry.value, secret, entry.comment)
                 })
                 .collect()
         };
+        if secrets.is_empty() {
+            return Err("a selected item has no exportable variables".to_owned());
+        }
         for (position, (key, value, secret, comment)) in secrets.into_iter().enumerate() {
             resolved.push(Resolved {
                 comment,
@@ -183,8 +250,17 @@ fn classify(
     Ok(())
 }
 
-fn read_existing_env(directory: &Path) -> String {
-    std::fs::read_to_string(directory.join(".env")).unwrap_or_default()
+fn preview_revision(
+    file_revision: &str,
+    rows: &[Resolved],
+    skip: &[String],
+) -> Result<String, String> {
+    let mut digest = Sha256::new().chain_update(file_revision);
+    serde_json::to_writer(&mut digest, skip).map_err(|error| error.to_string())?;
+    for entry in rows {
+        serde_json::to_writer(&mut digest, &entry.row).map_err(|error| error.to_string())?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub(crate) fn preview(
@@ -193,23 +269,46 @@ pub(crate) fn preview(
 ) -> Result<ExportPreviewV2, String> {
     let directory = validate_export_directory(Path::new(&request.directory))
         .map_err(|error| error.to_string())?;
-    let mut resolved = resolve_rows(vault, &request.selections)?;
+    let mut resolved = resolve_rows(vault, &request.selections, Phase::Preview)?;
     let skip: HashSet<String> = request.skip_keys.iter().cloned().collect();
-    classify(&mut resolved, &read_existing_env(&directory), &skip)?;
+    let (file_revision, contents) = super::commands::project_env::read_current(&directory)?;
+    classify(
+        &mut resolved,
+        contents.as_deref().unwrap_or_default(),
+        &skip,
+    )?;
     Ok(ExportPreviewV2 {
+        revision: preview_revision(&file_revision, &resolved, &request.skip_keys)?,
         rows: resolved.into_iter().map(|item| item.row).collect(),
     })
 }
 
+#[cfg(test)]
 pub(crate) fn apply(
     vault: &VaultService,
     request: &ExportRequestV2,
 ) -> Result<ExportOutcomeV2, String> {
+    apply_checked(vault, request, &preview(vault, request)?.revision)
+}
+
+fn apply_checked(
+    vault: &VaultService,
+    request: &ExportRequestV2,
+    revision: &str,
+) -> Result<ExportOutcomeV2, String> {
     let directory = validate_export_directory(Path::new(&request.directory))
         .map_err(|error| error.to_string())?;
-    let mut resolved = resolve_rows(vault, &request.selections)?;
+    let mut resolved = resolve_rows(vault, &request.selections, Phase::Apply)?;
     let skip: HashSet<String> = request.skip_keys.iter().cloned().collect();
-    classify(&mut resolved, &read_existing_env(&directory), &skip)?;
+    let (file_revision, contents) = super::commands::project_env::read_current(&directory)?;
+    classify(
+        &mut resolved,
+        contents.as_deref().unwrap_or_default(),
+        &skip,
+    )?;
+    if preview_revision(&file_revision, &resolved, &request.skip_keys)? != revision {
+        return Err("project file or export selection changed; preview again".into());
+    }
     if resolved.iter().any(|item| item.row.status == "conflict") {
         return Err("the same variable name comes from more than one selected item".to_owned());
     }
@@ -232,7 +331,7 @@ pub(crate) fn apply(
     if entries.is_empty() {
         return Err("nothing to export".to_owned());
     }
-    plan::write_project_env(
+    plan::write_checked_project_env(
         &directory,
         &entries,
         &WriteOptions {
@@ -241,6 +340,7 @@ pub(crate) fn apply(
             merge_existing: true,
             replace_existing: false,
         },
+        Some(contents.as_deref()),
     )
     .map_err(|error| error.message)?;
     let display_name = directory
@@ -274,6 +374,7 @@ pub fn export_preview_v2(
 #[tauri::command]
 pub fn export_apply_v2(
     request: ExportRequestV2,
+    revision: String,
     state: State<'_, AppState>,
 ) -> Result<ExportOutcomeV2, String> {
     touch_activity(&state)?;
@@ -281,7 +382,7 @@ pub fn export_apply_v2(
     let vault = guard
         .as_ref()
         .ok_or_else(|| "vault unavailable".to_owned())?;
-    apply(vault, &request)
+    apply_checked(vault, &request, &revision)
 }
 
 #[cfg(test)]
@@ -436,6 +537,53 @@ mod tests {
         let comments: String = env.lines().filter(|l| l.starts_with('#')).collect();
         assert!(!comments.contains(FAKE_KEY) && !comments.contains(FAKE_PASSWORD));
         assert!(!example.contains(FAKE_KEY) && !example.contains(FAKE_PASSWORD));
+    }
+
+    #[test]
+    fn stale_preview_cannot_overwrite_external_edits_or_change_the_selection() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let vault = vault(data.path());
+        let key = api_key(&vault);
+        let mut export = request(project.path(), vec![selection(&key, None)], &[]);
+        let revision = preview(&vault, &export).unwrap().revision;
+        export.skip_keys.push("OPENAI_MODEL".into());
+        assert!(apply_checked(&vault, &export, &revision).is_err());
+        export.skip_keys.clear();
+        let path = project.path().join(".env");
+        fs::write(&path, "OPENAI_API_KEY=external-edit\n").unwrap();
+        assert!(apply_checked(&vault, &export, &revision).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "OPENAI_API_KEY=external-edit\n"
+        );
+        assert!(!project.path().join(".env.example").exists());
+        assert!(!project.path().join(".gitignore").exists());
+        apply(&vault, &export).unwrap();
+        assert!(fs::read_to_string(path).unwrap().contains(FAKE_KEY));
+    }
+
+    #[test]
+    fn preview_does_not_decrypt_but_apply_rejects_corrupt_payloads() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let vault = vault(data.path());
+        let database = Database::open(data.path().join("vault.sqlite")).unwrap();
+        let id = database
+            .create_secret(secrethub_storage::NewSecret {
+                name: "Corrupt fixture".into(),
+                provider_id: "generic".into(),
+                env_key: "TEST_KEY".into(),
+                description: String::new(),
+                tags: Vec::new(),
+                ciphertext: vec![0],
+                nonce: vec![0; 12],
+            })
+            .unwrap();
+        let export = request(project.path(), vec![selection(&id, None)], &[]);
+        assert_eq!(preview(&vault, &export).unwrap().rows[0].display, MASK);
+        assert!(apply(&vault, &export).is_err());
+        assert!(!project.path().join(".env").exists());
     }
 
     #[test]
@@ -616,6 +764,8 @@ mod tests {
         assert!(attempt(vec![selection("missing", None)]).is_err());
         assert!(attempt(vec![selection(&key, Some(&["X"]))]).is_err());
         assert!(attempt(vec![selection(&server, Some(&["NOPE"]))]).is_err());
+        assert!(attempt(vec![selection(&key, None), selection(&server, Some(&[]))]).is_err());
+        assert!(attempt(vec![selection(&server, Some(&["SSH_PORT", "SSH_PORT"]))]).is_err());
         assert!(attempt(vec![selection(&server, None), selection(&server, None)]).is_err());
         let missing = tempfile::tempdir().unwrap().path().join("gone");
         assert!(preview(&vault, &request(&missing, vec![selection(&key, None)], &[])).is_err());
@@ -628,6 +778,32 @@ mod tests {
             )
         )
         .is_err());
+    }
+
+    #[test]
+    fn invalid_existing_env_fails_without_leaking_parse_input_or_writing_files() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let vault = vault(data.path());
+        let key = api_key(&vault);
+        let invalid_env = "BROKEN=\"parse-secret-sentinel";
+        let env_path = project.path().join(".env");
+        fs::write(&env_path, invalid_env).unwrap();
+
+        let error = apply(
+            &vault,
+            &request(project.path(), vec![selection(&key, None)], &[]),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "existing .env could not be parsed; fix its syntax first"
+        );
+        assert!(!error.contains("parse-secret-sentinel"));
+        assert_eq!(fs::read_to_string(env_path).unwrap(), invalid_env);
+        assert!(!project.path().join(".env.example").exists());
+        assert!(!project.path().join(".gitignore").exists());
     }
 
     #[test]

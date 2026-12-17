@@ -10,9 +10,25 @@
 #
 # Kept ASCII-only on purpose: `irm | iex` may decode the script with the wrong code page.
 # SECRETHUB_INSTALL_BASE overrides the download directory (used for local testing).
+function Get-ConnectionOutcome($items, $exitCode) {
+  $connectedCount = @($items | Where-Object { $_.status -eq 'connected' -and $_.id -notlike 'skill:*' }).Count
+  $failedCount = @($items | Where-Object { $_.status -eq 'failed' }).Count
+  $skippedCount = @($items | Where-Object { $_.status -eq 'skipped' }).Count
+  $failed = $exitCode -ne 0 -or $failedCount -gt 0 -or $connectedCount -eq 0
+  $status = if (-not $failed) { 'connected' } elseif ($connectedCount -gt 0) { 'partial-failure' } else { 'disconnected' }
+  [pscustomobject]@{
+    Status = $status
+    ConnectedCount = $connectedCount
+    FailedCount = $failedCount
+    SkippedCount = $skippedCount
+  }
+}
+
 & {
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue' # Invoke-WebRequest is very slow on PowerShell 5.1 with the progress bar
+  $scriptExitCode = 0
+  $installSucceeded = $false
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
   $base = if ($env:SECRETHUB_INSTALL_BASE) { $env:SECRETHUB_INSTALL_BASE.TrimEnd('/') } else { 'https://updates.9aizhuan.com/secrethub' }
@@ -29,12 +45,23 @@
     $setup = Join-Path $tmp $info.file
     Write-Host "Downloading SecretHub $($info.version) ..."
     Invoke-WebRequest -UseBasicParsing "$base/$($info.file)" -OutFile $setup
-    $hash = (Get-FileHash -Algorithm SHA256 $setup).Hash
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+      $stream = [IO.File]::OpenRead($setup)
+      try {
+        $hash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+      } finally {
+        $stream.Dispose()
+      }
+    } finally {
+      $sha256.Dispose()
+    }
     if ($hash -ne $info.sha256.ToUpperInvariant()) { throw "Checksum mismatch (got $hash). Nothing was installed." }
 
     Write-Host 'Installing ...'
     $install = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
     if ($install.ExitCode -ne 0) { throw "Installer exited with code $($install.ExitCode)." }
+    $installSucceeded = $true
 
     $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SecretHub'
     $dir = (Get-ItemProperty -Path $uninstallKey -ErrorAction SilentlyContinue).InstallLocation
@@ -48,25 +75,45 @@
     $connect = Start-Process -FilePath $exe -ArgumentList '--connect-ai' -Wait -PassThru -NoNewWindow `
       -RedirectStandardOutput $out -RedirectStandardError $err
     $text = if (Test-Path $out) { Get-Content $out -Raw -Encoding UTF8 } else { '' }
+    $items = @()
     if ($text) {
-      foreach ($item in ($text | ConvertFrom-Json)) {
+      $items = @($text | ConvertFrom-Json)
+      foreach ($item in $items) {
         Write-Host ('  {0,-30} {1,-10} {2}' -f $item.id, $item.status, $item.detail)
       }
     } else {
       $detail = if (Test-Path $err) { (Get-Content $err -Raw -Encoding UTF8) } else { '' }
       Write-Warning "Connecting AI tools printed nothing (exit $($connect.ExitCode)). $detail"
     }
-    if ($connect.ExitCode -ne 0) {
-      Write-Warning 'Some AI tools were not connected. Open SecretHub > Settings > Connect AI tools to retry.'
-    }
+
+    $connection = Get-ConnectionOutcome $items $connect.ExitCode
+    $connectionFailed = $connection.Status -ne 'connected'
 
     Start-Process -FilePath $exe
     Write-Host ''
-    Write-Host "SecretHub $($info.version) is installed." -ForegroundColor Green
-    Write-Host 'Next: set your master password in the SecretHub window, then restart Claude Code / Claude Desktop / Cursor.'
+    if ($connectionFailed) {
+      if ($connection.Status -eq 'partial-failure') {
+        Write-Host "SecretHub $($info.version) is installed, but AI tool connection partially failed ($($connection.ConnectedCount) connected, $($connection.FailedCount) failed, $($connection.SkippedCount) not detected)." -ForegroundColor Yellow
+      } else {
+        Write-Host "SecretHub $($info.version) is installed, but no AI tools were connected ($($connection.FailedCount) failed, $($connection.SkippedCount) not detected)." -ForegroundColor Yellow
+      }
+      Write-Host 'Retry: open SecretHub > Settings > Connect AI tools. Keep this window open to see the failure status.'
+      $scriptExitCode = 1
+    } else {
+      Write-Host "SecretHub $($info.version) is installed and connected." -ForegroundColor Green
+      Write-Host 'Next: set your master password in the SecretHub window, then restart Claude Code / Claude Desktop / Cursor.'
+    }
   } catch {
-    Write-Host "SecretHub install failed: $($_.Exception.Message)" -ForegroundColor Red
+    if ($installSucceeded) {
+      Write-Host "SecretHub installer finished, but AI tool connection could not be confirmed: $($_.Exception.Message)" -ForegroundColor Yellow
+      Write-Host 'Retry: open SecretHub > Settings > Connect AI tools.'
+    } else {
+      Write-Host "SecretHub install failed: $($_.Exception.Message)" -ForegroundColor Red
+      Write-Host 'If SecretHub is already installed, retry from SecretHub > Settings > Connect AI tools.'
+    }
+    $scriptExitCode = 1
   } finally {
     Remove-Item -Recurse -Force -Path $tmp -ErrorAction SilentlyContinue
   }
+  if ($scriptExitCode -ne 0) { throw 'SecretHub setup incomplete. See the preceding details.' }
 }

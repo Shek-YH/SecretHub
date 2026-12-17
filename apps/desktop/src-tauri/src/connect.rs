@@ -111,7 +111,11 @@ fn find_in_path(
 }
 
 fn find_claude() -> Option<PathBuf> {
-    find_in_path("claude", platform::tool_search_path(), platform::EXECUTABLE_EXTS)
+    find_in_path(
+        "claude",
+        platform::tool_search_path(),
+        platform::EXECUTABLE_EXTS,
+    )
 }
 
 // ---------- JSON config merge ----------
@@ -143,12 +147,18 @@ pub fn merge_mcp_json(file: &Path, exe: &Path) -> ConnectItemResult {
     if !parent.is_dir() {
         return ConnectItemResult::Skipped("未检测到该软件（配置目录不存在）".to_owned());
     }
-    let existed = file.exists();
-    let mut root: Value = if existed {
-        let text = match fs::read_to_string(file) {
-            Ok(text) => text,
+    let original = match fs::symlink_metadata(file) {
+        Ok(metadata) if !metadata.is_file() => {
+            return ConnectItemResult::Failed("配置路径不是普通文件，未做任何修改".into());
+        }
+        Ok(_) => match fs::read_to_string(file) {
+            Ok(text) => Some(text),
             Err(error) => return ConnectItemResult::Failed(format!("无法读取配置文件：{error}")),
-        };
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return ConnectItemResult::Failed(format!("无法检查配置文件：{error}")),
+    };
+    let mut root: Value = if let Some(text) = &original {
         let text = text.trim_start_matches('\u{feff}');
         if text.trim().is_empty() {
             Value::Object(Map::new())
@@ -174,24 +184,89 @@ pub fn merge_mcp_json(file: &Path, exe: &Path) -> ConnectItemResult {
     let Some(servers) = servers.as_object_mut() else {
         return ConnectItemResult::Failed("mcpServers 不是对象，未做任何修改".to_owned());
     };
-    servers.insert(
-        SERVER_NAME.to_owned(),
-        json!({ "command": exe.to_string_lossy(), "args": [] }),
-    );
-    if existed {
+    let desired = json!({ "command": exe.to_string_lossy(), "args": [] });
+    if let Some(existing) = servers.get(SERVER_NAME) {
+        if existing == &desired {
+            return ConnectItemResult::Connected(file.display().to_string());
+        }
+        return ConnectItemResult::Failed(
+            "已有不同的 SecretHub 配置，已保留原文件，请确认后再连接".into(),
+        );
+    }
+    servers.insert(SERVER_NAME.to_owned(), desired);
+    if let Some(contents) = &original {
         let mut backup = file.as_os_str().to_owned();
         backup.push(".bak");
-        if let Err(error) = fs::copy(file, PathBuf::from(backup)) {
+        if fs::symlink_metadata(&backup).is_ok() {
+            backup.push(format!(".{}", uuid::Uuid::new_v4()));
+        }
+        if let Err(error) = secrethub_exporter::write_atomic(Path::new(&backup), contents, false) {
             return ConnectItemResult::Failed(format!("无法备份原配置：{error}"));
+        }
+        if fs::read_to_string(file).ok().as_ref() != Some(contents) {
+            return ConnectItemResult::Failed("配置文件已变化，未覆盖，请重试".into());
         }
     }
     let text = match serde_json::to_string_pretty(&root) {
         Ok(text) => text,
         Err(error) => return ConnectItemResult::Failed(error.to_string()),
     };
-    match fs::write(file, text) {
+    match secrethub_exporter::write_atomic(file, &text, original.is_some()) {
         Ok(()) => ConnectItemResult::Connected(file.display().to_string()),
         Err(error) => ConnectItemResult::Failed(format!("无法写入配置文件：{error}")),
+    }
+}
+
+fn existing_claude_config_result(file: &Path, exe: &Path) -> Option<ConnectItemResult> {
+    if !file.exists() {
+        return None;
+    }
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) => {
+            return Some(ConnectItemResult::Failed(format!(
+                "无法读取 Claude Code 配置：{error}"
+            )))
+        }
+    };
+    let root: Value = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(value) => value,
+        Err(error) => {
+            return Some(ConnectItemResult::Failed(format!(
+                "Claude Code 配置不是有效 JSON，已保留原文件：{error}"
+            )))
+        }
+    };
+    let Some(object) = root.as_object() else {
+        return Some(ConnectItemResult::Failed(
+            "Claude Code 配置顶层不是对象，已保留原文件".to_owned(),
+        ));
+    };
+    let Some(servers) = object.get("mcpServers") else {
+        return None;
+    };
+    let Some(servers) = servers.as_object() else {
+        return Some(ConnectItemResult::Failed(
+            "Claude Code 配置中的 mcpServers 不是对象，已保留原文件".to_owned(),
+        ));
+    };
+    let Some(existing) = servers.get(SERVER_NAME) else {
+        return None;
+    };
+    let matches_exe =
+        existing.get("command").and_then(Value::as_str) == Some(exe.to_string_lossy().as_ref());
+    let has_empty_args = existing
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if matches_exe && has_empty_args {
+        Some(ConnectItemResult::Connected(
+            "Claude Code 已有同路径配置，未重复添加".to_owned(),
+        ))
+    } else {
+        Some(ConnectItemResult::Failed(
+            "Claude Code 已有同名但内容不同的配置，已保留原配置；请在 Settings > Connect AI tools 手动核对".to_owned(),
+        ))
     }
 }
 
@@ -215,22 +290,45 @@ pub fn is_link(path: &Path) -> bool {
     false
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+#[derive(Default)]
+struct SkillCopySummary {
+    copied_files: usize,
+    conflicting_files: usize,
+}
+
+fn copy_dir_preserving_existing(from: &Path, to: &Path) -> std::io::Result<SkillCopySummary> {
+    if is_link(to) {
+        return Ok(SkillCopySummary {
+            conflicting_files: 1,
+            ..SkillCopySummary::default()
+        });
+    }
     fs::create_dir_all(to)?;
+    let mut summary = SkillCopySummary::default();
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), target)?;
+            let nested = copy_dir_preserving_existing(&entry.path(), &target)?;
+            summary.copied_files += nested.copied_files;
+            summary.conflicting_files += nested.conflicting_files;
+        } else if is_link(&target) || is_link(&entry.path()) {
+            summary.conflicting_files += 1;
+        } else if !target.try_exists()? {
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            std::io::copy(&mut fs::File::open(entry.path())?, &mut output)?;
+            summary.copied_files += 1;
+        } else if fs::read(entry.path())? != fs::read(&target)? {
+            summary.conflicting_files += 1;
         }
     }
-    Ok(())
+    Ok(summary)
 }
 
-/// Copy the bundled skills into `dest_root/<name>`; only those directories are touched.
-/// Links (dev machines point these at the repo) are left alone.
+/// Add missing bundled skill files without replacing user files or links.
 pub fn copy_skills(source_root: &Path, dest_root: &Path) -> Vec<ConnectItem> {
     SKILL_NAMES
         .iter()
@@ -245,16 +343,17 @@ pub fn copy_skills(source_root: &Path, dest_root: &Path) -> Vec<ConnectItem> {
                 return ConnectItem::new(&id, "skipped", "已链接开发目录");
             }
             let result = fs::create_dir_all(dest_root)
-                .and_then(|()| {
-                    if dest.exists() {
-                        fs::remove_dir_all(&dest)
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|()| copy_dir(&source, &dest));
+                .and_then(|()| copy_dir_preserving_existing(&source, &dest));
             match result {
-                Ok(()) => ConnectItem::new(&id, "connected", dest.display().to_string()),
+                Ok(summary) if summary.conflicting_files > 0 => ConnectItem::new(
+                    &id,
+                    "skipped",
+                    format!(
+                        "保留了 {} 个与新版内容不同的现有文件，补充了 {} 个新文件；请手动合并升级",
+                        summary.conflicting_files, summary.copied_files
+                    ),
+                ),
+                Ok(_) => ConnectItem::new(&id, "connected", dest.display().to_string()),
                 Err(error) => ConnectItem::new(&id, "failed", error.to_string()),
             }
         })
@@ -286,12 +385,26 @@ fn connect_claude_code(exe: &Path) -> ConnectItem {
             "PATH 里没有找到 claude 命令（未安装 Claude Code）",
         );
     };
-    // Re-registering fails if the name exists, so remove first; a missing entry is fine.
-    let _ = run_claude(&claude, &["mcp", "remove", "--scope", "user", SERVER_NAME]);
+    let config = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    if let Some(result) =
+        config.and_then(|dir| existing_claude_config_result(&dir.join(".claude.json"), exe))
+    {
+        return result.into_item("claude-code");
+    }
     let exe_text = exe.to_string_lossy().into_owned();
     match run_claude(
         &claude,
-        &["mcp", "add", "--scope", "user", SERVER_NAME, "--", &exe_text],
+        &[
+            "mcp",
+            "add",
+            "--scope",
+            "user",
+            SERVER_NAME,
+            "--",
+            &exe_text,
+        ],
     ) {
         Ok(output) if output.status.success() => {
             ConnectItem::new("claude-code", "connected", "已执行 claude mcp add")
@@ -321,10 +434,18 @@ fn read_state(app: &AppHandle) -> ConnectState {
         .unwrap_or_default()
 }
 
-fn write_state(app: &AppHandle) {
+fn should_write_state(items: &[ConnectItem]) -> bool {
+    !items.iter().any(|item| item.status == "failed")
+        && items
+            .iter()
+            .any(|item| item.status == "connected" && !item.id.starts_with("skill:"))
+}
+
+fn write_state(app: &AppHandle, items: &[ConnectItem]) {
     if let Some(path) = state_path(app) {
         let state = ConnectState {
-            connected_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            connected_version: should_write_state(items)
+                .then(|| env!("CARGO_PKG_VERSION").to_owned()),
         };
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
@@ -343,6 +464,7 @@ fn connect_all(app: &AppHandle) -> Vec<ConnectItem> {
             "failed",
             "找不到随安装包附带的 secrethub-mcp 程序",
         ));
+        write_state(app, &items);
         return items;
     };
     items.push(connect_claude_code(&exe));
@@ -366,7 +488,7 @@ fn connect_all(app: &AppHandle) -> Vec<ConnectItem> {
             "找不到打包的 skills 或用户目录",
         )),
     }
-    write_state(app);
+    write_state(app, &items);
     items
 }
 
@@ -396,7 +518,7 @@ pub fn cli_requested() -> bool {
 /// One JSON array on stdout; exit code 1 when any item failed. Nothing is "connected" if the
 /// sidecar is missing, so that also counts as a failure.
 pub fn cli_report(items: &[ConnectItem]) -> (String, i32) {
-    let failed = items.iter().any(|item| item.status == "failed");
+    let failed = !should_write_state(items);
     let text = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned());
     (text, i32::from(failed))
 }
@@ -469,7 +591,7 @@ mod tests {
     fn merge_keeps_other_keys_and_writes_backup() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("claude_desktop_config.json");
-        let original = r#"{"theme":"dark","mcpServers":{"other":{"command":"x","args":["1"]},"secrethub":{"command":"old"}}}"#;
+        let original = r#"{"theme":"dark","mcpServers":{"other":{"command":"x","args":["1"]}}}"#;
         fs::write(&file, original).unwrap();
         assert!(matches!(
             merge_mcp_json(&file, &exe()),
@@ -486,6 +608,57 @@ mod tests {
             fs::read_to_string(dir.path().join("claude_desktop_config.json.bak")).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn clients_preserve_conflicting_registrations_and_accept_identical_ones() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let original = r#"{"mcpServers":{"secrethub":{"command":"custom"}}}"#;
+        fs::write(&file, original).unwrap();
+        assert!(matches!(
+            merge_mcp_json(&file, &exe()),
+            ConnectItemResult::Failed(_)
+        ));
+        assert!(matches!(
+            existing_claude_config_result(&file, &exe()),
+            Some(ConnectItemResult::Failed(_))
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let file = dir.path().join("new.json");
+        for _ in 0..2 {
+            assert!(matches!(
+                merge_mcp_json(&file, &exe()),
+                ConnectItemResult::Connected(_)
+            ));
+        }
+        assert!(matches!(
+            existing_claude_config_result(&file, &exe()),
+            Some(ConnectItemResult::Connected(_))
+        ));
+        assert!(!dir.path().join("new.json.bak").exists());
+    }
+
+    #[test]
+    fn merge_preserves_an_existing_backup_and_saves_the_current_original() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("mcp.json");
+        let backup = dir.path().join("mcp.json.bak");
+        let original = "\u{feff}{\"theme\":\"dark\"}";
+        fs::write(&file, original).unwrap();
+        fs::write(&backup, "older backup").unwrap();
+        assert!(matches!(
+            merge_mcp_json(&file, &exe()),
+            ConnectItemResult::Connected(_)
+        ));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "older backup");
+        assert!(fs::read_dir(dir.path()).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("mcp.json.bak.")
+                && fs::read_to_string(entry.path()).unwrap() == original
+        }));
     }
 
     #[test]
@@ -526,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_are_copied_and_only_their_dirs_are_replaced() {
+    fn skills_are_copied_without_replacing_existing_files() {
         let dir = tempdir().unwrap();
         let (source, dest) = (dir.path().join("src"), dir.path().join("dest"));
         make_source(&source);
@@ -537,7 +710,10 @@ mod tests {
         let items = copy_skills(&source, &dest);
         assert_eq!(items.len(), SKILL_NAMES.len());
         assert!(items.iter().all(|item| item.status == "connected"));
-        assert!(!dest.join("secrethub-import").join("stale.md").exists());
+        assert_eq!(
+            fs::read_to_string(dest.join("secrethub-import").join("stale.md")).unwrap(),
+            "old"
+        );
         assert_eq!(
             fs::read_to_string(dest.join("secrethub-import").join("SKILL.md")).unwrap(),
             "new secrethub-import"
@@ -548,6 +724,43 @@ mod tests {
             .join("a.md")
             .exists());
         assert!(dest.join("unrelated").join("keep.md").exists());
+    }
+
+    #[test]
+    fn skill_copy_preserves_custom_content_at_bundled_paths() {
+        let dir = tempdir().unwrap();
+        let (source, dest) = (dir.path().join("src"), dir.path().join("dest"));
+        make_source(&source);
+        fs::create_dir_all(dest.join("secrethub-import").join("references")).unwrap();
+        fs::write(
+            dest.join("secrethub-import").join("SKILL.md"),
+            "user customization",
+        )
+        .unwrap();
+        fs::write(
+            dest.join("secrethub-import")
+                .join("references")
+                .join("a.md"),
+            "user reference",
+        )
+        .unwrap();
+        let items = copy_skills(&source, &dest);
+        assert!(items
+            .iter()
+            .any(|item| item.id == "skill:secrethub-import" && item.status == "skipped"));
+        assert_eq!(
+            fs::read_to_string(dest.join("secrethub-import").join("SKILL.md")).unwrap(),
+            "user customization"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                dest.join("secrethub-import")
+                    .join("references")
+                    .join("a.md")
+            )
+            .unwrap(),
+            "user reference"
+        );
     }
 
     #[test]
@@ -588,10 +801,16 @@ mod tests {
             (linked.status.as_str(), linked.detail.as_str()),
             ("skipped", "已链接开发目录")
         );
-        assert_eq!(fs::read_to_string(dev.join("SKILL.md")).unwrap(), "dev copy");
+        assert_eq!(
+            fs::read_to_string(dev.join("SKILL.md")).unwrap(),
+            "dev copy"
+        );
         assert!(is_link(&link));
         assert_eq!(
-            items.iter().filter(|item| item.status == "connected").count(),
+            items
+                .iter()
+                .filter(|item| item.status == "connected")
+                .count(),
             SKILL_NAMES.len() - 1
         );
     }
@@ -610,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_report_fails_only_on_failed_items() {
+    fn cli_report_rejects_failed_or_all_skipped_results() {
         let ok = vec![
             ConnectItem::new("claude-code", "skipped", "no claude"),
             ConnectItem::new("cursor", "connected", "ok"),
@@ -623,5 +842,31 @@ mod tests {
 
         let bad = vec![ConnectItem::new("sidecar", "failed", "missing")];
         assert_eq!(cli_report(&bad).1, 1);
+        let skipped = vec![ConnectItem::new("cursor", "skipped", "not installed")];
+        assert_eq!(cli_report(&skipped).1, 1);
+        assert_eq!(cli_report(&[]).1, 1);
+        let partial = vec![
+            ConnectItem::new("cursor", "connected", "ok"),
+            ConnectItem::new("claude-code", "failed", "add failed"),
+        ];
+        assert_eq!(cli_report(&partial).1, 1);
+    }
+
+    #[test]
+    fn connect_state_requires_a_connection_without_failures() {
+        let connected = vec![ConnectItem::new("cursor", "connected", "ok")];
+        let not_detected = vec![ConnectItem::new("claude-code", "skipped", "not installed")];
+        let partial = vec![
+            ConnectItem::new("cursor", "connected", "ok"),
+            ConnectItem::new("claude-code", "failed", "add failed"),
+        ];
+        assert!(should_write_state(&connected));
+        assert!(!should_write_state(&not_detected));
+        assert!(!should_write_state(&partial));
+        assert!(!should_write_state(&[]));
+        assert_eq!(
+            cli_report(&[ConnectItem::new("skill:example", "connected", "ok")]).1,
+            1
+        );
     }
 }

@@ -20,12 +20,13 @@
 #   APPLE_API_ISSUER=<Issuer ID>  APPLE_API_KEY=<Key ID>  APPLE_API_KEY_PATH=<path to AuthKey_<Key ID>.p8>
 # --adhoc builds without them (ad-hoc signature, not notarized: Gatekeeper blocks it on other Macs).
 #
-#   bash scripts/release-macos.sh --notes "..." --dry-run
+#   bash scripts/release-macos.sh --ssh-host release-host --remote-dir /var/www/secrethub \
+#     --base-url https://downloads.example.org/secrethub --notes "..." --dry-run
 set -euo pipefail
 
-SSH_HOST=tx-bt
-REMOTE_DIR=/www/wwwroot/updates.9aizhuan.com/secrethub
-BASE_URL=https://updates.9aizhuan.com/secrethub
+SSH_HOST=""
+REMOTE_DIR=""
+BASE_URL=""
 KEY_PATH="$HOME/.tauri/secrethub-updater.key"
 NOTES=""
 DRY_RUN=0
@@ -33,6 +34,9 @@ SKIP_BUILD=0
 ADHOC=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --ssh-host) SSH_HOST="$2"; shift 2 ;;
+    --remote-dir) REMOTE_DIR="$2"; shift 2 ;;
+    --base-url) BASE_URL="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
     --key) KEY_PATH="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -41,6 +45,8 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+[ -n "$SSH_HOST" ] && [ -n "$REMOTE_DIR" ] && [ -n "$BASE_URL" ] || { echo "pass --ssh-host, --remote-dir and --base-url" >&2; exit 2; }
+case "$BASE_URL" in https://*) ;; *) echo "--base-url must use HTTPS" >&2; exit 2 ;; esac
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 # Non-login shells skip ~/.zprofile; fall back to Homebrew's rustup so tauri finds cargo.

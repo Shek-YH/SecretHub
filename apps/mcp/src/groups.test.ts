@@ -43,6 +43,28 @@ afterEach(() => rmSync(directory, { recursive: true, force: true }));
 const lookup = (store = openCatalogStore(path)) => ({ secret: (id: string) => store.get(id), providers: [] });
 
 describe('config groups in the catalog', () => {
+  it('pages large groups and only emits values when explicitly allowed', () => {
+    seed();
+    const db = new DatabaseSync(path);
+    db.exec('BEGIN');
+    const insert = db.prepare('INSERT INTO group_variables VALUES (?, ?, ?, 0, ?)');
+    for (let index = 0; index < 205; index += 1) insert.run('g1', 3 + index, `EXTRA_${index}`, `VALUE_${index}`);
+    db.exec('COMMIT');
+    db.close();
+    const store = openCatalogStore(path);
+    const page = store.groupVariables('g1', { limit: 100, offset: 100 });
+    expect(page).toMatchObject({ found: true, total: 208, count: 100, offset: 100, hasMore: true, nextOffset: 200 });
+    expect(page.items[0]).toEqual({ name: 'EXTRA_97', secret: false, value: 'VALUE_97' });
+    const blocked = new DatabaseSync(path);
+    blocked.exec("UPDATE secrets SET ai_values = 0 WHERE id = 'g1'");
+    blocked.close();
+    const denied = store.groupVariables('g1', { limit: 2, offset: 0 });
+    expect(denied.items[0]).toMatchObject({ name: 'SSH_HOST', secret: false });
+    expect(denied.items[0]).not.toHaveProperty('value');
+    expect(store.groupVariables('k1', { limit: 10, offset: 0 })).toMatchObject({ found: false, total: 0, items: [] });
+    expect(store.groupVariables('unknown', { limit: 10, offset: 0 })).toMatchObject({ found: false, total: 0, items: [] });
+  });
+
   it('lists groups with plain values and never a secret value', () => {
     seed();
     const store = openCatalogStore(path);
@@ -55,6 +77,16 @@ describe('config groups in the catalog', () => {
       { name: 'SSH_PORT', secret: false, value: '22' },
     ]);
     expect(JSON.stringify(store.list({ limit: 100, offset: 0 }))).not.toContain(SECRET_MARKER);
+  });
+
+  it('only returns values for explicitly plain variables', () => {
+    seed();
+    const db = new DatabaseSync(path);
+    db.exec("UPDATE group_variables SET secret = 2 WHERE name = 'SSH_PASSWORD'");
+    db.close();
+    const group = openCatalogStore(path).get('g1')!;
+    expect(group.variables![1]).toEqual({ name: 'SSH_PASSWORD', secret: true });
+    expect(JSON.stringify(group)).not.toContain(SECRET_MARKER);
   });
 
   it('returns no plain values when the group turns AI values off, but keeps the names', () => {
@@ -84,7 +116,19 @@ describe('config groups in the catalog', () => {
     db.exec("INSERT INTO secrets (id, name, provider_id, env_key, value_type) VALUES ('g', 'Old', 'group', '', 'env_group'); INSERT INTO secret_payloads VALUES ('g', X'0A');");
     db.close();
     const group = openCatalogStore(path).get('g')!;
+    expect(group.aiValues).toBe(false);
     expect(group.variables).toEqual([]);
+  });
+
+  it('does not expose plain values when the legacy schema has no ai_values column', () => {
+    const db = new DatabaseSync(path);
+    db.exec(SCHEMA.replace(', ai_values INTEGER NOT NULL DEFAULT 1', ''));
+    db.exec("INSERT INTO secrets (id, name, provider_id, env_key, value_type) VALUES ('g', 'Old group', 'group', '', 'env_group'); INSERT INTO secret_payloads VALUES ('g', X'0A'); INSERT INTO group_variables VALUES ('g', 0, 'SSH_HOST', 0, '203.0.113.9');");
+    db.close();
+    const group = openCatalogStore(path).get('g')!;
+    expect(group.aiValues).toBe(false);
+    expect(group.variables).toEqual([{ name: 'SSH_HOST', secret: false }]);
+    expect(JSON.stringify(group)).not.toContain('203.0.113.9');
   });
 });
 

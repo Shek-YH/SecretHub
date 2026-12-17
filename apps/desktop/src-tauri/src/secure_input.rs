@@ -822,7 +822,9 @@ pub fn store(
     values: &HashMap<String, String>,
     registry: &[ProviderDefinition],
 ) -> Result<(String, String), String> {
-    let taken = import_flow::snapshot(vault)?.names;
+    let taken = vault
+        .list_secret_names()
+        .map_err(|error| error.to_string())?;
     let name = import_flow::unique_name(template.name.trim(), &taken);
     let present = |field: &Field| values.get(&field.key).filter(|value| !value.is_empty());
     match template.item_type.as_str() {
