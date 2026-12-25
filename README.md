@@ -46,3 +46,15 @@ For manual inspection after creating/unlocking the local vault, import the synth
 ## Security
 
 Read [SECURITY.md](SECURITY.md) before using real credentials. Never paste a real API key into chat, tests, fixtures or commits.
+
+### Local macOS installation (single app)
+
+Use `bash scripts/install-local-macos.sh` for local desktop builds, and launch
+`/Applications/SecretHub.app`. The installer stops if SecretHub is running,
+keeps the original vault untouched, registers the canonical app and removes
+the generated bundle after the new installation is verified. No permanent app
+backup is retained. For a pre-built bundle in the
+same Cargo target directory, use `--install-built`. Do not launch temporary or
+release-output copies directly. The desktop also uses Tauri's single-instance
+plugin (focus existing window) and an OS-level exclusive vault startup lock.
+The independent MCP sidecar remains supported.

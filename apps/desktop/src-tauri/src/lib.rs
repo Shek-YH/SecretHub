@@ -15,6 +15,7 @@ mod export;
 mod groups;
 mod import;
 mod import_flow;
+mod instance;
 mod items;
 mod mask;
 mod media;
@@ -52,12 +53,26 @@ pub(crate) fn database_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub fn run() {
     tauri::Builder::default()
+        // Register before all other plugins: secondary launches must exit before
+        // setup opens the shared vault or starts the MCP queue workers.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(update::UpdateState::default())
         .setup(|app| {
             let path = database_path(app.handle()).map_err(Box::<dyn std::error::Error>::from)?;
             if let Some(data_dir) = path.parent() {
+                // Prevent concurrent startup even if IPC initialization races or fails.
+                let Some(lock) = instance::VaultInstanceLock::acquire(data_dir)? else {
+                    std::process::exit(0);
+                };
+                app.manage(lock);
                 // Best effort: MCP falls back to the bundled catalog when this file is missing.
                 let _ = catalog::write_effective_models(
                     &catalog::models_path(data_dir),
