@@ -270,3 +270,12 @@ body { background: #071126; color: #eef4ff; }
 
 .group-variable-row .group-var-description { grid-column: 1 / -1; }
 .field-description { display: block; opacity: 0.75; }
+
+.ai-connect-bar { max-width: 1250px; margin: 22px auto 0; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; border: 1px solid #5278ff; border-radius: 8px; background: #102552; }
+.ai-connect-bar.connected { padding: 9px 14px; border-color: #203760; background: #0b1933; }
+.ai-connect-copy { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; min-width: 0; }
+.ai-connect-copy strong { color: #eef4ff; font-size: 13px; }
+.ai-connect-copy span { color: #91a6c9; font-size: 12px; line-height: 1.5; }
+.ai-connect-copy .form-error { margin-top: 0; }
+.ai-connect-bar button { flex-shrink: 0; }
+.ai-connect-bar + .security-strip { margin-top: 14px; }

@@ -13,8 +13,10 @@ function itemLabel(t: Translation, id: string): string {
   return id;
 }
 
-/** Settings block that connects the bundled MCP server and skills to the user's AI tools. */
-export function AiConnectSettings({ t }: { t: Translation }) {
+const CONNECTED_EVENT = 'secrethub:ai-connected';
+
+/** Shared state for the connect flow, used by the home bar and the settings block. */
+function useAiConnect() {
   const [status, setStatus] = useState<ConnectStatus | null>(null);
   const [items, setItems] = useState<ConnectItem[]>([]);
   const [busy, setBusy] = useState(false);
@@ -22,19 +24,46 @@ export function AiConnectSettings({ t }: { t: Translation }) {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
-    backend.aiConnectStatus().then((next) => { if (!cancelled) setStatus(next); }).catch((reason) => { if (!cancelled) setError(String(reason)); });
-    return () => { cancelled = true; };
+    const load = () => { backend.aiConnectStatus().then((next) => { if (!cancelled) setStatus(next); }).catch((reason) => { if (!cancelled) setError(String(reason)); }); };
+    load();
+    // The home bar and the settings block are both mounted; a connect in one refreshes the other.
+    window.addEventListener(CONNECTED_EVENT, load);
+    return () => { cancelled = true; window.removeEventListener(CONNECTED_EVENT, load); };
   }, []);
-  if (!isTauriRuntime()) return <section className="catalog-settings" aria-label={t.aiConnect.title}><h3>{t.aiConnect.title}</h3><div className="model-empty">{t.aiConnect.desktopOnly}</div></section>;
   async function connect() {
     setBusy(true);
     setError('');
     try {
       setItems(await backend.aiConnect());
       setStatus(await backend.aiConnectStatus());
+      window.dispatchEvent(new Event(CONNECTED_EVENT));
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   }
+  return { status, items, busy, error, connect };
+}
+
+/** Home-page bar so the MCP/skill install entry is visible without opening Settings. */
+export function AiConnectBar({ t }: { t: Translation }) {
+  const { status, items, busy, error, connect } = useAiConnect();
+  if (!isTauriRuntime() || !status) return null;
+  // A connection made by an older app version points at an outdated sidecar, so it needs redoing.
+  const upToDate = status.connectedVersion !== null && status.connectedVersion === status.appVersion;
+  const failed = items.filter((item) => item.status === 'failed').length;
+  const message = items.length > 0
+    ? (failed > 0 ? t.aiConnect.barSomeFailed.replace('{n}', String(failed)) : t.aiConnect.barDone)
+    : upToDate ? t.aiConnect.connectedAt.replace('{version}', status.appVersion)
+      : status.connectedVersion ? t.aiConnect.barOutdated : t.aiConnect.barNotConnected;
+  return <section className={`ai-connect-bar${upToDate ? ' connected' : ''}`} aria-label={t.aiConnect.title}>
+    <div className="ai-connect-copy"><strong>{t.aiConnect.title}</strong><span>{message}</span>{!status.sidecarFound && <span className="form-error">{t.aiConnect.sidecarMissing}</span>}{error && <span className="form-error" role="alert">{error}</span>}</div>
+    <button className={upToDate ? 'secondary-button' : 'primary-button'} disabled={busy || !status.sidecarFound} onClick={() => void connect()}>{busy ? t.aiConnect.connecting : upToDate ? t.aiConnect.reconnect : t.aiConnect.button}</button>
+  </section>;
+}
+
+/** Settings block that connects the bundled MCP server and skills to the user's AI tools. */
+export function AiConnectSettings({ t }: { t: Translation }) {
+  const { status, items, busy, error, connect } = useAiConnect();
+  if (!isTauriRuntime()) return <section className="catalog-settings" aria-label={t.aiConnect.title}><h3>{t.aiConnect.title}</h3><div className="model-empty">{t.aiConnect.desktopOnly}</div></section>;
   const statusText = (value: ConnectItem['status']) => value === 'connected' ? t.aiConnect.connected : value === 'skipped' ? t.aiConnect.skipped : t.aiConnect.failed;
   return <section className="catalog-settings" aria-label={t.aiConnect.title}>
     <h3>{t.aiConnect.title}</h3>

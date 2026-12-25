@@ -8,7 +8,7 @@ import { CaptureModal } from './KeyCapture';
 import { InputWaitingBanner, SecureInputModal } from './SecureInput';
 import { AUTO_LOCK_EVENT, backend, isTauriRuntime, type BackendModel, type BackendSettings, type CapabilityModelRow, type CapabilitySuggestionBatch, type CaptureRequest, type GroupPublic, type InputRequest, type InputSaved, type ImportApplyOutcome, type ImportReview, type PendingImportRequest, type PendingOrganizeRequest, type AiImportNotice, type ProfileVariables, type MediaRequest, type PendingPlan, type PendingSyncRequest, type PlanPreview, type ProjectEnvEntry, type VaultStatus } from './lib/backend';
 import { CatalogSettings } from './CatalogSettings';
-import { AiConnectSettings } from './AiConnectSettings';
+import { AiConnectBar, AiConnectSettings } from './AiConnectSettings';
 import { UpdateButton, UpdateSettings } from './UpdateControls';
 import { AboutLinks } from './AboutLinks';
 import { applyEffectiveCatalog, defaultApiKeyEnvKey, defaultEndpointEnvKey, groupProviders, providerKind, providerTemplates, resolveProviderId, type ProviderTemplate } from './providers';
@@ -530,6 +530,7 @@ export function App() {
             <button className="primary-button" onClick={openAdd}><span aria-hidden="true">+</span>{t.header.add}</button>
           </div>
         </header>
+        <AiConnectBar t={t} />
         <section className="security-strip" aria-label="Security status">
           <span className="shield-icon" aria-hidden="true">◆</span><span>{t.security.localOnly}</span><span className="strip-divider" /><span>{t.security.encrypted}</span><span className="strip-divider" /><span>{t.security.audit}</span>
         </section>
